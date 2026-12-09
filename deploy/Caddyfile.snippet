@@ -1,5 +1,5 @@
 # 知识体系 —— 放在 aliyun 的 /etc/caddy/Caddyfile 的 wkeeli.cn { ... } 块内
-# 位置：块内兜底 `reverse_proxy http://180.76.180.249:8000` 之前（建议紧跟最后一个 handle_path 块）。
+# 位置：块内兜底 `reverse_proxy localhost:5000` 之前（建议紧跟 /translate 的 handle_path 之后）。
 # 之后：caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
 #
 # handle_path 会剥掉 /know 前缀，后端因此收到 /、/static/...、/api/...、/uploads/...

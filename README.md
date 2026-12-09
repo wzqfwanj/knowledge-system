@@ -97,7 +97,8 @@ bash deploy/setup-server.sh
 ```
 
 在 aliyun 的 `/etc/caddy/Caddyfile` 的 `wkeeli.cn { ... }` 块内、兜底
-`reverse_proxy http://180.76.180.249:8000` 之前加入 `deploy/Caddyfile.snippet` 的内容，然后：
+`reverse_proxy localhost:5000` 之前加入 `deploy/Caddyfile.snippet` 的内容（也可以用
+`deploy/insert_caddy_route.py` 自动插入），然后：
 
 ```bash
 caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
@@ -118,3 +119,11 @@ bash deploy/deploy.sh     # 构建前端 → scp 后端/dist/.env → systemctl 
 - 单个知识点只存纯文本知识点列表 + 摘要，不做富文本 / Markdown 渲染
 - 问答不索引全文，只把「分类 + 知识点标题 + 摘要」放进上下文（控制在 3000 字内）
 - Element Plus 全量引入（约 1 MB JS / 373 KB CSS），与模板保持一致，未做按需拆分
+
+## 常见问题
+
+- **AI 回复「百炼账户欠费了（Arrearage）」**：百炼账号余额不足 / 欠费，充值恢复后即可正常
+  调用；`.env` 里的 Key 不用改。
+- **AI 回复「百炼 API Key 无效或已过期」**：检查 `BAILIAN_API_KEY` 是否复制完整、工作空间是否一致。
+- **改了 Caddyfile 之后 404**：注意 `/know/*` 必须加在 `wkeeli.cn { ... }` 块内、兜底
+  `reverse_proxy localhost:5000` 之前；改完 `caddy validate` 再 `systemctl reload caddy`。

@@ -46,6 +46,20 @@ def api_key():
     return os.environ.get("BAILIAN_API_KEY", "").strip()
 
 
+def friendly_http_error(code, detail):
+    """把百炼的英文错误翻译成能给用户看的中文提示。"""
+    text = (detail or "").replace("\n", " ")[:500]
+    if "Arrearage" in text or "overdue-payment" in text:
+        return "百炼账户欠费了（Arrearage），充值后就能恢复正常。"
+    if "invalid_api_key" in text or code == 401:
+        return "百炼 API Key 无效或已过期，请检查 BAILIAN_API_KEY。"
+    if code == 429 or "Throttling" in text or "rate limit" in text.lower():
+        return "模型调用太频繁被限流了，稍等一会儿再试。"
+    if code >= 500:
+        return f"模型服务暂时不可用（HTTP {code}），稍后重试。"
+    return f"模型调用失败（HTTP {code}）：{text[:200]}"
+
+
 def chat(messages, model, max_tokens=1200, temperature=0.2):
     key = api_key()
     if not key:
@@ -70,14 +84,16 @@ def chat(messages, model, max_tokens=1200, temperature=0.2):
     except urllib.error.HTTPError as error:
         detail = ""
         try:
-            detail = error.read().decode("utf-8")[:300]
+            detail = error.read().decode("utf-8")
         except Exception:
             pass
-        raise AIError(f"模型调用失败（HTTP {error.code}）{detail}") from error
+        raise AIError(friendly_http_error(error.code, detail)) from error
     except urllib.error.URLError as error:
         raise AIError(f"连不上模型服务：{error.reason}") from error
     except TimeoutError as error:
         raise AIError("模型响应超时，请稍后重试。") from error
+    except json.JSONDecodeError as error:
+        raise AIError("模型返回格式异常。") from error
 
     try:
         return data["choices"][0]["message"]["content"] or ""
