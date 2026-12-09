@@ -26,7 +26,8 @@ const emit = defineEmits(["select"]);
 <style scoped>
 .tags {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: flex-start;
   gap: 8px;
 }
 
@@ -39,6 +40,7 @@ const emit = defineEmits(["select"]);
   font: inherit;
   font-size: 13px;
   line-height: 1.6;
+  text-align: left;
   cursor: pointer;
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
