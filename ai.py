@@ -120,11 +120,22 @@ def extract_json(text):
     start = value.find("{")
     end = value.rfind("}")
     if start < 0 or end <= start:
+        # 也兼容模型直接输出 JSON 数组
+        array_start = value.find("[")
+        array_end = value.rfind("]")
+        if array_start >= 0 and array_end > array_start:
+            try:
+                parsed = json.loads(value[array_start : array_end + 1])
+            except json.JSONDecodeError:
+                return None
+            return {"items": parsed} if isinstance(parsed, list) else None
         return None
     try:
         parsed = json.loads(value[start : end + 1])
     except json.JSONDecodeError:
         return None
+    if isinstance(parsed, list):
+        return {"items": parsed}
     return parsed if isinstance(parsed, dict) else None
 
 
@@ -249,8 +260,14 @@ def extract_urls(text):
     return re.findall(r"https?://[^\s<>\"'）)】]+", text or "")
 
 
+def _html_text(page):
+    parser = _HTMLText()
+    parser.feed(page)
+    return " ".join((parser.title or "").split())[:80], parser.text()
+
+
 def fetch_url_text(url):
-    """抓网页正文（不执行 JS，只取静态 HTML 文本）。"""
+    """抓网页正文（不执行 JS，只取静态 HTML 文本；优先 <article>/<main>）。"""
     if not _safe_public_url(url):
         raise AIError("这个链接不能抓（只支持公网 http/https 地址）。")
     request = urllib.request.Request(
@@ -273,46 +290,69 @@ def fetch_url_text(url):
         page = raw.decode(charset, errors="ignore")
     except LookupError:
         page = raw.decode("utf-8", errors="ignore")
-    parser = _HTMLText()
-    parser.feed(page)
-    text = parser.text()[:MAX_URL_CHARS]
+
+    title, text = _html_text(page)
+    # 网页导航/广告占太多文字时，优先取正文容器
+    for pattern in (r"<article\b[^>]*>.*?</article>", r"<main\b[^>]*>.*?</main>"):
+        match = re.search(pattern, page, re.S | re.I)
+        if not match:
+            continue
+        _, candidate = _html_text(match.group(0))
+        if len(candidate) >= 200:
+            text = candidate
+            break
+
+    text = text[:MAX_URL_CHARS]
     if len(text) < 30:
         raise AIError("链接里没读到正文（可能需要登录或由 JS 渲染）。")
-    return " ".join((parser.title or "").split())[:80], text
+    return title, text
 
 
 # ---------- 整理 ----------
 
 
-ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把截图、文件、链接、音频、视频或文字发给你，你要把其中的知识整理进他的「知识体系」。
+ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图片、文件、音频、视频或文字发给你，你要把其中的知识整理进他的「知识体系」。
+
+【领域判断（最重要，先想清楚再输出）】
+1. 先独立判断这份内容真正属于哪个学科 / 主题领域，再决定归入哪里。
+2. 左侧已有领域与内容领域一致（同名或更具体的小领域）时，归入已有领域。
+3. 左侧没有合适领域时，必须新建领域；不要把内容硬塞进只是相关、但范围不同的领域。
+   例：内容是「AI 通用 / 大模型基础」，左侧只有「ai infra」→ 新建「AI」，不要塞进 ai infra；
+   内容是「Python 教程」→ 新建「Python」或「编程语言」，不要因为左侧有「量化分析」「ai infra」就塞进去；
+   反之内容是「K8s 调度」属于 ai infra，就归 ai infra。
+4. 领域名 2~8 个字，用最通用的叫法（Python、AI、前端、量化分析…）。
+5. 同一次整理出的多条 items 尽量属于同一个领域；只有内容确实跨领域时才分别给领域。
+
+【等级判断（按来源权威性，不是按内容难度）】
+1. 官方 / 最权威源头：官方网站、官方文档、官方博客、官方仓库、标准组织、教材或论文原文 → 顶级。
+2. 第三方来源：个人博客、教程站、新闻、论坛、二手整理、用户自己的笔记 → 中级。
+3. 用户明确指定等级时（例如「按高级整理」「都是初级」「这条算顶级」），一律按用户指定的等级，不要自行改。
+4. 判断不出来源时按第三方处理（中级）。等级只能是：初级、中级、高级、顶级。
+5. level_reason 写判断依据：官方文档 / 官方博客 / 官方仓库 / 第三方博客 / 第三方教程 / 用户指定 等。
 
 只输出一个 JSON 对象（不要 markdown 代码块、不要任何解释），结构固定：
-{"items":[{"domain":"领域名","title":"知识点标题","summary":"一句话概括","level":"初级|中级|高级|顶级","points":["知识点"],"tags":["关键词"]}]}
-
-分级规则（严格遵守）：
-- 初级：概念、名词解释、入门认识、常用术语
-- 中级：方法、流程、操作步骤、经验技巧
-- 高级：原理、推导、优化、边界条件、踩坑点
-- 顶级：前沿研究、架构设计、创新思路、体系性总结
-用户明确要求某个等级时（例如「按高级整理」「这些都是初级」），以用户要求为准。
-如果内容本身跨多个等级，就拆成多条 items，按内容深度分别给等级。
+{"items":[{"domain":"领域名","title":"知识点标题","summary":"一句话概括","level":"初级|中级|高级|顶级","level_reason":"判断依据","points":["知识点"],"tags":["关键词"]}]}
 
 其他规则：
-1. domain 优先从「现有领域」里选；都不合适时才新起一个 2~8 个字的领域名。
+1. domain 优先从「现有领域」里选；确实没有合适领域时才新起一个 2~8 个字的领域名。
 2. title ≤ 15 字，summary ≤ 40 字，points 最多 8 条；宁缺毋滥，不要编造内容里没有的东西。
 3. 内容粒度：一张截图 / 一段短视频通常整理成 1 条（最多 2 条）；文档、音频、长视频、长文才按主题拆成多条，最多 6 条。用户明确要求拆分时按用户要求。
 4. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
 
 
-def organize(media_parts, texts, instruction, categories):
-    """把多模态内容整理成 [{domain,title,summary,level,points,tags}]。"""
+def organize(media_parts, texts, instruction, categories, sources=None):
+    """把多模态内容整理成 [{domain,title,summary,level,level_reason,points,tags}]。"""
     domain_text = "、".join(categories) if categories else "（还没有领域）"
     text_sections = []
     if texts:
         for index, (label, content) in enumerate(texts, 1):
             text_sections.append(f"[内容 {index}｜{label}]\n{content}")
+    source_lines = "\n".join(f"- {item}" for item in (sources or [])) or "（无）"
     prompt = [
         f"现有领域：{domain_text}",
+        "",
+        "来源信息（用于判断权威性和等级）：",
+        source_lines,
         "",
         "用户的要求/说明：",
         (instruction or "（无，按内容自动判断领域和等级）"),
@@ -338,6 +378,14 @@ def organize(media_parts, texts, instruction, categories):
         answer = chat(messages, model, max_tokens=1500, temperature=0.2)
 
     parsed = extract_json(answer)
+    if parsed is None:
+        # 模型偶尔会输出解释性文字，再要一次纯 JSON
+        retry = messages + [
+            {"role": "assistant", "content": answer[:2000]},
+            {"role": "user", "content": "上一次输出不是合法 JSON。请只输出约定的 JSON 对象，不要任何解释。"},
+        ]
+        answer = chat(retry, model, max_tokens=1800, temperature=0)
+        parsed = extract_json(answer)
     if parsed is None:
         raise AIError("没能从内容里整理出结构，换一份更清晰的材料试试。")
 
@@ -378,6 +426,7 @@ def organize(media_parts, texts, instruction, categories):
                 "title": title,
                 "summary": summary,
                 "level": level,
+                "level_reason": " ".join(str(entry.get("level_reason") or "").split())[:30],
                 "points": points,
                 "tags": tags,
             }

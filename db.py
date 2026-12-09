@@ -120,7 +120,7 @@ def normalize_level(value):
     for level in LEVELS:
         if level in text:
             return level
-    return "初级"
+    return "中级"
 
 
 def get_root(conn):

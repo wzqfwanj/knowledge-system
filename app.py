@@ -254,7 +254,9 @@ def organize_mode(message, uploads):
 
         with open_db() as conn:
             categories = [item["name"] for item in db.children(conn, db.get_root(conn)["id"])]
-        items = ai.organize(media_parts, texts, instruction, categories)
+        sources = [f"文件：{item['name']}（{item['kind']}）" for item in attachments]
+        sources += [f"链接：{url}" for url in urls[: ai.MAX_URLS]]
+        items = ai.organize(media_parts, texts, instruction, categories, sources)
     except ai.AIError as error:
         return fail(str(error), 400 if "暂不支持" in str(error) or "太大" in str(error) else 502)
     except Exception:
@@ -301,19 +303,21 @@ def organize_mode(message, uploads):
     if len(results) == 1:
         result = results[0]
         count = point_counts.get(result["node_id"], len(result["points"]))
+        reason = (items[0].get("level_reason") or "").strip()
+        level_text = f"{result['level']}·{reason}" if reason else result["level"]
         if result["action"] == "created":
             reply = (
                 f"已整理进「{result['category']}」→「{result['title']}」"
-                f"（{result['level']}），共 {count} 个知识点。"
+                f"（{level_text}），共 {count} 个知识点。"
             )
         elif result["added"]:
             reply = (
-                f"「{result['category']}」下已有「{result['title']}」（{result['level']}），"
+                f"「{result['category']}」下已有「{result['title']}」（{level_text}），"
                 f"补充了 {result['added']} 个新知识点（现在共 {count} 个）。"
             )
         else:
             reply = (
-                f"「{result['category']}」下已有「{result['title']}」（{result['level']}），"
+                f"「{result['category']}」下已有「{result['title']}」（{level_text}），"
                 "这份内容之前都收录过了，没有重复入库。"
             )
     else:
