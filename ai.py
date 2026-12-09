@@ -266,10 +266,46 @@ def _html_text(page):
     return " ".join((parser.title or "").split())[:80], parser.text()
 
 
+# 这些站点的页面基本都需要登录 / JS 渲染，服务端抓不到正文，错误提示里给个明确建议
+SITE_HINTS = (
+    ("xiaohongshu.com", "小红书"),
+    ("xhslink.com", "小红书"),
+    ("douyin.com", "抖音"),
+    ("weibo.com", "微博"),
+    ("zhihu.com", "知乎"),
+    ("mp.weixin.qq.com", "微信公众号"),
+)
+
+
+def _site_hint(host):
+    host = (host or "").lower()
+    for domain, name in SITE_HINTS:
+        if host == domain or host.endswith("." + domain):
+            return name
+    return ""
+
+
+# 页面「死掉 / 要登录 / 要 JS」的典型痕迹
+DEAD_MARKERS = (
+    "页面不见了", "页面不存在", "内容不存在", "无法访问", "请先登录", "请登录",
+    "扫码登录", "安全验证", "验证码", "not found", "access denied", "enable javascript",
+    "请开启javascript", "请开启 javascript",
+)
+# 这些站点的正文基本都在 JS 里，抓到很短的文本基本就是空壳页面
+STRICT_SITES = ("小红书", "抖音", "微博")
+
+
+def _looks_dead(title, text):
+    blob = ((title or "") + " " + (text or "")).lower()
+    return any(marker in blob for marker in DEAD_MARKERS)
+
+
 def fetch_url_text(url):
     """抓网页正文（不执行 JS，只取静态 HTML 文本；优先 <article>/<main>）。"""
     if not _safe_public_url(url):
         raise AIError("这个链接不能抓（只支持公网 http/https 地址）。")
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    site = _site_hint(host)
     request = urllib.request.Request(
         url,
         headers={
@@ -282,7 +318,8 @@ def fetch_url_text(url):
             raw = response.read(800000)
             charset = response.headers.get_content_charset() or "utf-8"
     except urllib.error.HTTPError as error:
-        raise AIError(f"打开链接失败（HTTP {error.code}）。") from error
+        hint = f"（{site}的页面需要登录）" if site else ""
+        raise AIError(f"打开链接失败（HTTP {error.code}）{hint}。") from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise AIError(f"打开链接失败：{error}") from error
 
@@ -303,8 +340,13 @@ def fetch_url_text(url):
             break
 
     text = text[:MAX_URL_CHARS]
-    if len(text) < 30:
-        raise AIError("链接里没读到正文（可能需要登录或由 JS 渲染）。")
+    if site and (len(text) < 800 or _looks_dead(title, text)):
+        raise AIError(
+            f"{site}的链接抓不到正文（页面需要登录 / 由 JS 渲染，或页面已失效）。"
+            "把页面截图拖进来最稳，或者复制正文文字发给我。"
+        )
+    if _looks_dead(title, text) or len(text) < 30:
+        raise AIError("链接里没读到正文（可能需要登录、页面不存在，或由 JS 渲染）。把页面截图拖进来，或复制正文发我。")
     return title, text
 
 
