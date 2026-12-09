@@ -59,8 +59,9 @@ npm install
 npm run dev
 ```
 
-生产构建：`cd frontend && npm run build`，产物在 `frontend/dist/`（`npm run build` 后由 Flask 读取
-根目录 `dist/`，`deploy/deploy.sh` 会自动上传）。
+生产构建：`cd frontend && npm run build`，产物在 `frontend/dist/`（部署时 `deploy/deploy.sh`
+会把它传到服务器 `/opt/knowledge/dist/`；本地想直接跑构建产物的话，把它复制到根目录
+`dist/` 再访问 `http://127.0.0.1:8340/`）。
 
 ## AI 配置
 
