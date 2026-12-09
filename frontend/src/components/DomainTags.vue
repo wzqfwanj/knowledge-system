@@ -27,33 +27,31 @@ const emit = defineEmits(["select"]);
 .tags {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
+  gap: 2px;
 }
 
 .tag {
-  padding: 4px 14px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 4px;
   background: transparent;
-  color: var(--muted);
+  color: var(--fg);
   font: inherit;
   font-size: 13px;
   line-height: 1.6;
   text-align: left;
   cursor: pointer;
-  transition: color 0.15s, border-color 0.15s, background 0.15s;
+  transition: background 0.15s;
 }
 
 .tag:hover {
-  color: var(--fg);
-  border-color: var(--fg);
+  background: var(--hover);
 }
 
 .tag.is-active {
   background: var(--hover);
-  border-color: var(--fg);
-  color: var(--fg);
 }
 
 .muted {
