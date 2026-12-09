@@ -1,7 +1,7 @@
 # 知识体系 · 个人知识收纳 + AI 自动整理
 
-把截图喂给 AI：拖一张笔记 / 图表 / 截图进右侧的「AI 整理助手」，它会自动提炼知识点、判断分类，
-并写进左侧的知识树。也可以直接问它知识库里已经收录了什么。
+把截图喂给 AI：拖一张笔记 / 图表 / 截图进右侧的「AI 整理助手」，它会自动提炼知识点、判断领域，
+并归到左侧对应的领域标签下。也可以直接问它知识库里已经收录了什么。
 
 - 线上地址：<https://wkeeli.cn/know/>（沿用 wkeeli.cn 站点登录）
 - 视觉：灰色单主题，按 `开发约束/前端约束` 的模板实现；AI 对话框直接复用 `组件_交互框` 的 `AiChatPanel`
@@ -10,7 +10,7 @@
 
 ## 功能
 
-- **知识树**：`知识体系 → 分类 → 知识点` 逐层浏览，点节点看内容
+- **领域标签**：左侧直接列出领域（量化分析 / ai infra…），点标签看该领域下的知识点；不再做多层树
 - **拖图整理**：拖拽 / 粘贴截图（PNG / JPG / GIF / WebP，≤ 10MB），视觉模型提取
   `标题 + 摘要 + 分类 + 知识点`，后端自动建分类、建节点
 - **合并去重**：同一分类下同名知识点会合并；近似重复的知识点不再入库
@@ -31,15 +31,15 @@
 ## 目录结构
 
 ```text
-app.py                 Flask 应用：知识树 API、AI 对话、静态托管
+app.py                 Flask 应用：领域/知识点 API、AI 对话、静态托管
 db.py                  SQLite 存储：节点树、合并去重、种子数据
 ai.py                  百炼模型调用：看图整理 JSON、知识库问答
 requirements.txt       后端依赖（flask / gunicorn）
 .env                   本地密钥（不入库，见 .env.example）
 data/                  运行时数据：knowledge.db + uploads/（不入库）
 frontend/              Vue 前端源码
-  src/App.vue          页面骨架：页头 + 知识树 + 详情 + AI 助手
-  src/components/      AiChatPanel.vue（模板原样复制）/ KnowledgeTree.vue / NodeDetail.vue
+  src/App.vue          页面骨架：页头 + 领域标签 + 知识点 + AI 助手
+  src/components/      AiChatPanel.vue（模板原样复制）/ DomainTags.vue / NodeDetail.vue
   src/style.css        模板自带：灰色变量 + Element Plus 变量映射
 deploy/                服务器部署文件（systemd 单元、Caddy 片段、初始化 / 发布脚本）
 ```
@@ -81,13 +81,13 @@ npm run dev
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/tree` | 知识树 + 统计 |
+| GET | `/api/tree` | 领域/知识点树 + 统计 |
 | GET | `/api/node/<id>` | 节点详情（路径 / 内容 / 图片 / 子节点） |
 | DELETE | `/api/node/<id>` | 删除叶子节点 |
 | POST | `/api/ai/chat` | `FormData`：`message`、`history`、`image`（可选）。带图 = 整理入库，纯文字 = 知识库问答 |
 
 `/api/ai/chat` 响应：`{ "reply": "...", "changes": [{ "label": "...", "href": "#/n/12" }] }`，
-与 `AiChatPanel` 的契约一致；`AiChatPanel` 额外 emit 一个 `replied` 事件，供宿主页面刷新知识树。
+与 `AiChatPanel` 的契约一致；`AiChatPanel` 额外 emit 一个 `replied` 事件，供宿主页面刷新领域/知识点。
 
 ## 部署
 
@@ -116,7 +116,7 @@ bash deploy/deploy.sh     # 构建前端 → scp 后端/dist/.env → systemctl 
 
 ## 已知取舍（最小实现）
 
-- 分类目前只能由 AI 建；要手动增删分类，后续再加
+- 领域（标签）目前只能由 AI 建；要手动增删领域，后续再加
 - 单个知识点只存纯文本知识点列表 + 摘要，不做富文本 / Markdown 渲染
 - 问答不索引全文，只把「分类 + 知识点标题 + 摘要」放进上下文（控制在 3000 字内）
 - Element Plus 全量引入（约 1 MB JS / 373 KB CSS），与模板保持一致，未做按需拆分

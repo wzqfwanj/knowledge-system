@@ -1,8 +1,8 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ElMessage } from "element-plus";
 import AiChatPanel from "./components/AiChatPanel.vue";
-import KnowledgeTree from "./components/KnowledgeTree.vue";
+import DomainTags from "./components/DomainTags.vue";
 import NodeDetail from "./components/NodeDetail.vue";
 import { fetchNode, fetchTree } from "./api";
 
@@ -11,6 +11,21 @@ const stats = ref(null);
 const node = ref(null);
 const currentId = ref(0);
 const loadingNode = ref(false);
+
+/** 左侧直接展示的一级领域 */
+const domains = computed(() => tree.value?.children || []);
+
+/** 当前选中节点属于哪个领域（知识点看它的父级领域） */
+const activeDomainId = computed(() => {
+  const path = node.value?.path || [];
+  if (path.length >= 3) {
+    return path[1].id;
+  }
+  if (path.length === 2) {
+    return path[1].id;
+  }
+  return 0;
+});
 
 const suggestions = [
   { label: "怎么用", prompt: "这个知识体系怎么用？" },
@@ -87,7 +102,10 @@ function onHashChange() {
 onMounted(async () => {
   try {
     const data = await loadTree();
-    const initial = hashId() || (data && data.id);
+    // 默认选第一个领域；老链接指向根节点时也回落到第一个领域
+    const firstDomain = data?.children?.[0]?.id || 0;
+    const fromHash = hashId();
+    const initial = fromHash && fromHash !== data?.id ? fromHash : firstDomain;
     if (initial) {
       await select(initial, { updateHash: false });
     }
@@ -115,9 +133,9 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="layout">
-      <aside class="col col-tree">
-        <p class="col-head">知识库</p>
-        <KnowledgeTree :tree="tree" :current-id="currentId" @select="select" />
+      <aside class="col col-tags">
+        <p class="col-head">领域</p>
+        <DomainTags :domains="domains" :active-id="activeDomainId" @select="select" />
       </aside>
 
       <section class="col col-detail">
@@ -181,7 +199,7 @@ h1 {
 
 .layout {
   display: grid;
-  grid-template-columns: 236px minmax(0, 1fr) 380px;
+  grid-template-columns: 200px minmax(0, 1fr) 380px;
   gap: 20px;
   align-items: start;
 }
@@ -190,15 +208,15 @@ h1 {
   min-width: 0;
 }
 
-.col-tree,
+.col-tags,
 .col-detail {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg);
 }
 
-.col-tree {
-  padding: 12px 10px 16px;
+.col-tags {
+  padding: 14px 14px 18px;
 }
 
 .col-detail {
@@ -207,7 +225,7 @@ h1 {
 }
 
 .col-head {
-  margin: 0 6px 8px;
+  margin: 0 2px 10px;
   color: var(--muted);
   font-size: 11px;
   letter-spacing: 0.12em;
@@ -215,7 +233,7 @@ h1 {
 
 @media (max-width: 1100px) {
   .layout {
-    grid-template-columns: 240px minmax(0, 1fr);
+    grid-template-columns: 200px minmax(0, 1fr);
   }
 
   .col-chat {

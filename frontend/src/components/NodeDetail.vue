@@ -21,6 +21,9 @@ const contentLines = computed(() =>
 
 const images = computed(() => (props.node?.images || []).map(imageUrl));
 
+/** 面包屑从领域开始，不显示根节点「知识体系」 */
+const crumbs = computed(() => (props.node?.path || []).slice(1));
+
 function goTo(id) {
   emit("select", id);
 }
@@ -56,14 +59,14 @@ async function remove() {
     <p v-if="loading" class="muted">加载中…</p>
 
     <template v-else-if="node">
-      <nav v-if="node.path.length > 1" class="crumbs" aria-label="所在位置">
-        <template v-for="(item, index) in node.path" :key="item.id">
+      <nav v-if="crumbs.length > 1" class="crumbs" aria-label="所在位置">
+        <template v-for="(item, index) in crumbs" :key="item.id">
           <span v-if="index" class="crumbs-sep">/</span>
           <button
             type="button"
             class="crumbs-link"
-            :class="{ 'is-current': index === node.path.length - 1 }"
-            @click="index < node.path.length - 1 ? goTo(item.id) : null"
+            :class="{ 'is-current': index === crumbs.length - 1 }"
+            @click="index < crumbs.length - 1 ? goTo(item.id) : null"
           >
             {{ item.name }}
           </button>
@@ -84,7 +87,7 @@ async function remove() {
       </ul>
 
       <div v-if="node.children.length" class="children">
-        <h3>{{ node.is_root ? "分类" : "子知识点" }}</h3>
+        <h3>{{ node.is_root ? "分类" : "知识点" }}</h3>
         <button
           v-for="child in node.children"
           :key="child.id"
