@@ -1,0 +1,16 @@
+[Unit]
+Description=Knowledge system (wkeeli.cn/know)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/knowledge
+Environment=PYTHONUNBUFFERED=1
+Environment=KNOWLEDGE_DATA=/opt/knowledge/data
+EnvironmentFile=/opt/knowledge/.env
+ExecStart=/opt/knowledge/.venv/bin/gunicorn --workers 2 --threads 4 --timeout 180 --bind 127.0.0.1:8350 app:app
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

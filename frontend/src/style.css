@@ -1,0 +1,166 @@
+/* ============================================================
+   AI 助手聊天组件 · Element Plus 版 · 全局样式
+   ------------------------------------------------------------
+   1) 设计变量：只有灰色一套
+   2) 把 Element Plus 的 CSS 变量整体映射到这套灰（深色模式基础上）
+   3) 基础排版与焦点
+   组件私有样式在 src/components/AiChatPanel.vue 的 <style scoped> 里。
+   ============================================================ */
+
+/* 注意：Element Plus 的深色变量挂在 html.dark 上（选择器优先级 0,1,1），
+   所以这里也用 :root, html.dark，才能盖过它。 */
+:root,
+html.dark {
+  --bg: #3a3f47;
+  --fg: #f2f3f5;
+  --muted: #b3b9c2;
+  --line: #4b525c;
+  --hover: #454c56;
+
+  /* ---------- Element Plus：先铺一层深灰 ---------- */
+
+  --el-font-family: inherit;
+  --el-border-radius-base: 6px;
+  --el-border-radius-round: 999px;
+
+  --el-color-white: #f2f3f5;
+  --el-color-black: #2f343b;
+
+  --el-color-primary: #f2f3f5;
+  --el-color-primary-light-3: #d6d9dd;
+  --el-color-primary-light-5: #b9bec5;
+  --el-color-primary-light-7: #6d747e;
+  --el-color-primary-light-8: #575e68;
+  --el-color-primary-light-9: #454c56;
+  --el-color-primary-dark-2: #e2e4e7;
+
+  --el-color-success: #c8cdd4;
+  --el-color-warning: #d0d4da;
+  --el-color-danger: #e6e8eb;
+  --el-color-error: #e6e8eb;
+  --el-color-info: #b3b9c2;
+
+  --el-color-success-light-8: #4b525c;
+  --el-color-success-light-9: #454c56;
+  --el-color-warning-light-8: #4b525c;
+  --el-color-warning-light-9: #454c56;
+  --el-color-danger-light-8: #4b525c;
+  --el-color-danger-light-9: #454c56;
+  --el-color-error-light-8: #4b525c;
+  --el-color-error-light-9: #454c56;
+  --el-color-info-light-8: #4b525c;
+  --el-color-info-light-9: #454c56;
+
+  --el-bg-color: #3a3f47;
+  --el-bg-color-page: #3a3f47;
+  --el-bg-color-overlay: #3f454d;
+
+  --el-text-color-primary: #f2f3f5;
+  --el-text-color-regular: #e3e6ea;
+  --el-text-color-secondary: #b3b9c2;
+  --el-text-color-placeholder: #969da7;
+  --el-text-color-disabled: #7d848e;
+
+  --el-border-color: #4b525c;
+  --el-border-color-light: #4b525c;
+  --el-border-color-lighter: #4b525c;
+  --el-border-color-extra-light: #4b525c;
+  --el-border-color-dark: #5a616b;
+  --el-border-color-darker: #5a616b;
+
+  --el-fill-color: #454c56;
+  --el-fill-color-light: #454c56;
+  --el-fill-color-lighter: #40464f;
+  --el-fill-color-extra-light: #3f454d;
+  --el-fill-color-dark: #4b525c;
+  --el-fill-color-darker: #4b525c;
+  --el-fill-color-blank: #3a3f47;
+
+  --el-box-shadow: none;
+  --el-box-shadow-light: none;
+  --el-box-shadow-lighter: none;
+  --el-box-shadow-dark: none;
+
+  --el-mask-color: rgba(24, 26, 29, 0.72);
+  --el-mask-color-extra-light: rgba(24, 26, 29, 0.4);
+}
+
+/* ---------- 基础 ---------- */
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.7 ui-sans-serif, -apple-system, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------- Element Plus 组件外观：统一成灰色描边 ---------- */
+
+.el-button {
+  --el-button-bg-color: transparent;
+  --el-button-text-color: var(--fg);
+  --el-button-border-color: var(--line);
+  --el-button-hover-bg-color: var(--hover);
+  --el-button-hover-text-color: var(--fg);
+  --el-button-hover-border-color: var(--fg);
+  --el-button-active-bg-color: var(--hover);
+  --el-button-active-text-color: var(--fg);
+  --el-button-active-border-color: var(--fg);
+  --el-button-disabled-bg-color: transparent;
+  --el-button-disabled-text-color: var(--muted);
+  --el-button-disabled-border-color: var(--line);
+}
+
+.el-button--primary {
+  --el-button-bg-color: var(--fg);
+  --el-button-text-color: var(--bg);
+  --el-button-border-color: var(--fg);
+  --el-button-hover-bg-color: #ffffff;
+  --el-button-hover-text-color: var(--bg);
+  --el-button-hover-border-color: #ffffff;
+  --el-button-active-bg-color: #e2e4e7;
+  --el-button-active-text-color: var(--bg);
+  --el-button-active-border-color: #e2e4e7;
+  --el-button-disabled-bg-color: #b9bec5;
+  --el-button-disabled-text-color: #4b525c;
+  --el-button-disabled-border-color: #b9bec5;
+}
+
+/* 主按钮转圈时，图标跟随文字颜色 */
+.el-button--primary.is-loading .el-icon.is-loading {
+  color: var(--bg);
+}
+
+/* 消息提示：灰底、细线、无阴影 */
+.el-message {
+  --el-message-bg-color: var(--hover);
+  --el-message-border-color: var(--line);
+  --el-message-text-color: var(--fg);
+}
+
+/* 滚动条颜色 */
+.el-scrollbar__thumb {
+  background-color: #6a717b;
+}
+
+.el-scrollbar__thumb:hover {
+  background-color: var(--muted);
+}
+
+/* ---------- 焦点 ---------- */
+
+:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}

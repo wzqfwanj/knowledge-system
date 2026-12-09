@@ -1,0 +1,18 @@
+# 依赖与构建产物
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+
+# 运行时数据（数据库、上传的图片）
+data/
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 系统
+.DS_Store
+Thumbs.db

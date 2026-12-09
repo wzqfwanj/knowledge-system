@@ -1,0 +1,11 @@
+# 知识体系 —— 放在 aliyun 的 /etc/caddy/Caddyfile 的 wkeeli.cn { ... } 块内
+# 位置：块内兜底 `reverse_proxy http://180.76.180.249:8000` 之前（建议紧跟最后一个 handle_path 块）。
+# 之后：caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+#
+# handle_path 会剥掉 /know 前缀，后端因此收到 /、/static/...、/api/...、/uploads/...
+# 全站 SSO（forward_auth @sso_protected）会自动覆盖本路径：浏览器访问需先登录 wkeeli。
+
+redir /know /know/ 308
+handle_path /know/* {
+    reverse_proxy 127.0.0.1:8350
+}
