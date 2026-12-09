@@ -1,45 +1,60 @@
-# 知识体系 · 个人知识收纳 + AI 自动整理
+# 知识体系 · 个人知识收纳 + AI 分级归纳
 
-把截图喂给 AI：拖一张笔记 / 图表 / 截图进右侧的「AI 整理助手」，它会自动提炼知识点、判断领域，
-并归到左侧对应的领域标签下。也可以直接问它知识库里已经收录了什么。
+把截图、文件、链接、文字、音频、视频发给 AI，它会判断领域、提炼知识点，并按
+**初级 / 中级 / 高级 / 顶级** 分级收进你的知识体系；也可以直接问它知识库里有什么。
 
 - 线上地址：<https://wkeeli.cn/know/>（沿用 wkeeli.cn 站点登录）
-- 视觉：灰色单主题，按 `开发约束/前端约束` 的模板实现；AI 对话框直接复用 `组件_交互框` 的 `AiChatPanel`
+- 视觉：灰色单主题，按 `开发约束/前端约束` 的模板实现；AI 对话框复用 `组件_交互框` 的
+  `AiChatPanel`（在其基础上扩展了多附件与「整理 / 提问」模式）
+- 后端：Python（`后端约束：技术栈 python`）
 
 ![预览](preview.png)
 
 ## 功能
 
-- **领域标签**：左侧直接列出领域（量化分析 / ai infra…），点标签看该领域下的知识点；不再做多层树
-- **拖图整理**：拖拽 / 粘贴截图（PNG / JPG / GIF / WebP，≤ 10MB），视觉模型提取
-  `标题 + 摘要 + 分类 + 知识点`，后端自动建分类、建节点
-- **合并去重**：同一分类下同名知识点会合并；近似重复的知识点不再入库
-- **原图保留**：每个知识点可点开来源截图（`el-image` 全屏预览）
-- **AI 问答**：纯文字提问时，模型只依据知识库里已收录的内容回答，不编造
-- **删除**：知识点可删除；分类需先删空子节点
-- 无外链资源、无 CDN、无网络字体，`npm run build` 后由 Flask 同源托管
+- **领域标签**：左侧竖排列出领域（量化分析 / ai infra…），点标签看该领域下的知识点
+- **四级分级**：领域内按 `初级 / 中级 / 高级 / 顶级` 分组展示，知识点标题旁带等级标记
+- **多格式整理**：图片、PDF、Word(docx)、txt/md、网页链接、音频、视频，一次最多 6 个附件
+- **按我的要求分级**：消息里写「按高级整理」「这些是初级」等，整批按指定等级入库；
+  同名知识点合并时等级也会同步成用户要求的等级
+- **自动拆条**：截图 / 短视频通常整理成 1 条；文档、音频、长视频按主题拆成多条（最多 6 条）
+- **合并去重**：同领域下同名知识点会合并，近似重复的知识点不再入库
+- **来源保留**：原图可点开大图；文档 / 音频 / 视频保留原文件下载链接
+- **提问模式**：基于知识库回答（回答里会带等级信息），不编造知识库外的内容
+- **删除**：知识点可删除；领域不可删（避免误删整域）
+
+## 支持的内容
+
+| 类型 | 格式 | 单条上限 | 处理方式 |
+| --- | --- | --- | --- |
+| 图片 | png / jpg / gif / webp / bmp | 10MB | 视觉模型直接看图整理 |
+| 文档 | pdf / docx / txt / md | 20MB | 本地抽取文字后整理（扫描版 PDF 无文字层不支持） |
+| 链接 | http / https | — | 服务端抓取静态 HTML 正文后整理（不执行 JS、需登录的页面不行） |
+| 音频 | mp3 / wav / m4a / ogg / aac / flac | 30MB | 多模态模型听音频后整理 |
+| 视频 | mp4 / mov / webm / mkv | 30MB | 多模态模型看视频后整理 |
 
 ## 技术栈
 
 | 层 | 选型 |
 | --- | --- |
 | 前端 | Vue 3（`<script setup>`）+ Vite 8 + Element Plus 2.14，灰色单主题 |
-| 后端 | Python 3 + Flask + SQLite（`后端约束：技术栈 python`） |
-| 模型 | 百炼 OpenAI 兼容网关：`qwen3-vl-plus` 看图整理、`qwen-plus` 问答 |
-| 部署 | aliyun 8.133.209.25 `/opt/knowledge` + systemd + Caddy 子路径 `/know/` |
+| 后端 | Python 3 + Flask + SQLite |
+| 模型 | 百炼 OpenAI 兼容网关：`qwen3.5-omni-plus` 处理图/音/视频，`qwen-plus` 处理纯文本 |
+| 文档解析 | `pypdf`（PDF）、`python-docx`（Word） |
+| 部署 | aliyun `/opt/knowledge` + systemd + Caddy 子路径 `/know/` |
 
 ## 目录结构
 
 ```text
-app.py                 Flask 应用：领域/知识点 API、AI 对话、静态托管
-db.py                  SQLite 存储：节点树、合并去重、种子数据
-ai.py                  百炼模型调用：看图整理 JSON、知识库问答
-requirements.txt       后端依赖（flask / gunicorn）
+app.py                 Flask 应用：知识接口、AI 对话（整理 / 提问）、静态托管
+db.py                  SQLite 存储：领域/知识点、分级、合并去重、来源附件
+ai.py                  百炼模型调用：多模态整理、文档解析、链接抓取、问答
+requirements.txt       后端依赖（flask / gunicorn / pypdf / python-docx）
 .env                   本地密钥（不入库，见 .env.example）
 data/                  运行时数据：knowledge.db + uploads/（不入库）
 frontend/              Vue 前端源码
   src/App.vue          页面骨架：页头 + 领域标签 + 知识点 + AI 助手
-  src/components/      AiChatPanel.vue（模板原样复制）/ DomainTags.vue / NodeDetail.vue
+  src/components/      AiChatPanel.vue（模板扩展版）/ DomainTags.vue / NodeDetail.vue
   src/style.css        模板自带：灰色变量 + Element Plus 变量映射
 deploy/                服务器部署文件（systemd 单元、Caddy 片段、初始化 / 发布脚本）
 ```
@@ -71,8 +86,8 @@ npm run dev
 | --- | --- |
 | `BAILIAN_API_KEY` | 必填，百炼工作空间 API Key |
 | `BAILIAN_BASE_URL` | 兼容网关地址，形如 `https://llm-xxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` |
-| `KNOWLEDGE_VL_MODEL` | 看图模型，默认 `qwen3-vl-plus` |
-| `KNOWLEDGE_TEXT_MODEL` | 问答模型，默认 `qwen-plus` |
+| `KNOWLEDGE_MM_MODEL` | 图 / 音频 / 视频整理模型，默认 `qwen3.5-omni-plus` |
+| `KNOWLEDGE_TEXT_MODEL` | 纯文本整理 / 问答模型，默认 `qwen-plus` |
 
 本地放 `.env`；服务器放 `/opt/knowledge/.env`（systemd `EnvironmentFile` 注入，权限 600）。
 `.env`、`data/` 都在 `.gitignore` 里，不会提交。
@@ -82,12 +97,12 @@ npm run dev
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/tree` | 领域/知识点树 + 统计 |
-| GET | `/api/node/<id>` | 节点详情（路径 / 内容 / 图片 / 子节点） |
-| DELETE | `/api/node/<id>` | 删除叶子节点 |
-| POST | `/api/ai/chat` | `FormData`：`message`、`history`、`image`（可选）。带图 = 整理入库，纯文字 = 知识库问答 |
+| GET | `/api/node/<id>` | 节点详情（等级 / 内容 / 来源附件 / 子节点） |
+| DELETE | `/api/node/<id>` | 删除知识点（有子节点不可删） |
+| POST | `/api/ai/chat` | `FormData`：`message`、`history`、`mode`（`organize` / `ask`）、`files`（可多个） |
 
-`/api/ai/chat` 响应：`{ "reply": "...", "changes": [{ "label": "...", "href": "#/n/12" }] }`，
-与 `AiChatPanel` 的契约一致；`AiChatPanel` 额外 emit 一个 `replied` 事件，供宿主页面刷新领域/知识点。
+`/api/ai/chat` 响应：`{ "reply": "...", "changes": [{ "label": "高级 · 标题", "href": "#/n/12" }] }`，
+与 `AiChatPanel` 的契约一致；`AiChatPanel` 额外 emit 一个 `replied` 事件，供宿主页面刷新知识。
 
 ## 部署
 
@@ -116,15 +131,18 @@ bash deploy/deploy.sh     # 构建前端 → scp 后端/dist/.env → systemctl 
 
 ## 已知取舍（最小实现）
 
+- 链接只抓静态 HTML 正文：不执行 JS，登录墙 / 单页应用抓不到
+- 扫描版 PDF 没有文字层，抽不出文字（需要 OCR，后续再加）
+- 音视频直接交给多模态模型，大文件会慢，且单条限制 30MB
 - 领域（标签）目前只能由 AI 建；要手动增删领域，后续再加
-- 单个知识点只存纯文本知识点列表 + 摘要，不做富文本 / Markdown 渲染
-- 问答不索引全文，只把「分类 + 知识点标题 + 摘要」放进上下文（控制在 3000 字内）
+- 问答不索引全文，只把「领域 + 等级 + 知识点标题 + 摘要」放进上下文（控制在 3000 字内）
 - Element Plus 全量引入（约 1 MB JS / 373 KB CSS），与模板保持一致，未做按需拆分
 
 ## 常见问题
 
 - **AI 回复「百炼账户欠费了（Arrearage）」**：百炼账号余额不足 / 欠费，充值恢复后即可正常
   调用；`.env` 里的 Key 不用改。
-- **AI 回复「百炼 API Key 无效或已过期」**：检查 `BAILIAN_API_KEY` 是否复制完整、工作空间是否一致。
+- **链接提示「没读到正文」**：页面需要登录、或被 JS 渲染，抓不到静态正文；换公开页面试试。
+- **音视频整理很久**：模型要完整处理音视频，通常几十秒；超过 240 秒会被服务端超时。
 - **改了 Caddyfile 之后 404**：注意 `/know/*` 必须加在 `wkeeli.cn { ... }` 块内、兜底
   `reverse_proxy localhost:5000` 之前；改完 `caddy validate` 再 `systemctl reload caddy`。

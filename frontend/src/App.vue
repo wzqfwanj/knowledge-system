@@ -27,11 +27,7 @@ const activeDomainId = computed(() => {
   return 0;
 });
 
-const suggestions = [
-  { label: "怎么用", prompt: "这个知识体系怎么用？" },
-  { label: "我有哪些知识", prompt: "我目前有哪些知识？" },
-  { label: "整理建议", prompt: "看看我的知识体系，给点补充建议" },
-];
+const suggestions = [];
 
 function hashId() {
   const match = /^#\/n\/(\d+)/.exec(window.location.hash);
@@ -125,10 +121,10 @@ onBeforeUnmount(() => {
     <header class="head">
       <div>
         <h1>知识体系</h1>
-        <p class="sub">收纳我掌握的全部知识 · 拖图给 AI 自动归类整理</p>
+        <p class="sub">收纳我掌握的全部知识 · AI 按 初级 / 中级 / 高级 / 顶级 分级归纳</p>
       </div>
       <p v-if="stats" class="stats">
-        {{ stats.categories }} 个分类 · {{ stats.items }} 个知识点
+        {{ stats.categories }} 个领域 · {{ stats.items }} 个知识点
       </p>
     </header>
 
@@ -152,10 +148,10 @@ onBeforeUnmount(() => {
           api="./api/ai/chat"
           mock="false"
           title="AI 整理助手"
-          welcome="把截图、笔记或图表拖到这里，我会自动归类进你的知识体系；也可以直接问我知识库里的内容。"
+          welcome="把截图、文件、链接、文字发给我，也可以拖音频 / 视频进来，我会按 初级 / 中级 / 高级 / 顶级 整理进你的知识体系；提问模式可以直接问知识库。"
           :suggestions="suggestions"
-          placeholder="拖入截图，或输入问题…"
-          note="支持拖拽 / 粘贴图片（PNG / JPG / GIF / WebP，单张 ≤ 10MB），发送后自动整理入库。"
+          placeholder="拖入文件，粘贴链接，或输入内容…"
+          note="整理模式：图片 / PDF / Word / 文本 / 音频 / 视频（单条 ≤ 30MB、单次 ≤ 6 个）自动分级入库；提问模式基于知识库回答。"
           @replied="onReplied"
         />
       </aside>

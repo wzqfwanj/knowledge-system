@@ -21,6 +21,9 @@ ROOT_NAME = "知识体系"
 DEFAULT_CATEGORIES = ["量化分析", "ai infra"]
 MAX_NAME = 40
 
+# 领域内知识的分级（从浅到深）
+LEVELS = ("初级", "中级", "高级", "顶级")
+
 CN_TZ = timezone(timedelta(hours=8))
 
 
@@ -48,6 +51,8 @@ def init_db():
                 summary TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL DEFAULT '',
                 images TEXT NOT NULL DEFAULT '[]',
+                files TEXT NOT NULL DEFAULT '[]',
+                level TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'ai',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -55,6 +60,19 @@ def init_db():
             );
             """
         )
+        # 老库补列（server/local 已有数据时也能平滑升级；gunicorn 多 worker 并发时忽略重复列）
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(nodes)")}
+        for column, ddl in (
+            ("level", "ALTER TABLE nodes ADD COLUMN level TEXT NOT NULL DEFAULT ''"),
+            ("files", "ALTER TABLE nodes ADD COLUMN files TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if column in columns:
+                continue
+            try:
+                conn.execute(ddl)
+            except sqlite3.OperationalError as error:
+                if "duplicate column" not in str(error).lower():
+                    raise
         root = conn.execute(
             "SELECT id FROM nodes WHERE parent_id IS NULL ORDER BY id LIMIT 1"
         ).fetchone()
@@ -87,10 +105,22 @@ def row_to_node(row):
         "summary": row["summary"],
         "content": row["content"],
         "images": json.loads(row["images"] or "[]"),
+        "files": json.loads(row["files"] or "[]"),
+        "level": row["level"] or "",
         "source": row["source"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def normalize_level(value):
+    text = " ".join(str(value or "").split())
+    if text in LEVELS:
+        return text
+    for level in LEVELS:
+        if level in text:
+            return level
+    return "初级"
 
 
 def get_root(conn):
@@ -122,17 +152,20 @@ def find_child(conn, parent_id, name):
     return row_to_node(row) if row else None
 
 
-def create_node(conn, parent_id, name, summary="", content="", images=None, source="ai"):
+def create_node(conn, parent_id, name, summary="", content="", images=None,
+                files=None, level="", source="ai"):
     ts = now_text()
     cur = conn.execute(
-        "INSERT INTO nodes(parent_id, name, summary, content, images, source, created_at, updated_at)"
-        " VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO nodes(parent_id, name, summary, content, images, files, level, source, created_at, updated_at)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             parent_id,
             clean_name(name),
             summary.strip(),
             content.strip(),
             json.dumps(images or [], ensure_ascii=False),
+            json.dumps(files or [], ensure_ascii=False),
+            normalize_level(level) if level else "",
             source,
             ts,
             ts,
@@ -162,6 +195,29 @@ def append_image(conn, node, rel_path):
     if rel_path and rel_path not in images:
         images.append(rel_path)
         update_node(conn, node["id"], images=json.dumps(images, ensure_ascii=False))
+
+
+def append_media(conn, node_id, attachments):
+    """把来源图片/文件挂到节点上（同路径只挂一次）。"""
+    node = get_node(conn, node_id)
+    if node is None or not attachments:
+        return
+    images = list(node["images"])
+    files = list(node["files"])
+    known_files = {item.get("path") for item in files if isinstance(item, dict)}
+    for item in attachments:
+        path = item.get("path")
+        if not path:
+            continue
+        if item.get("kind") == "image":
+            if path not in images:
+                images.append(path)
+        elif path not in known_files:
+            files.append({"path": path, "name": item.get("name") or path.split("/")[-1],
+                          "kind": item.get("kind") or "file"})
+            known_files.add(path)
+    update_node(conn, node_id, images=json.dumps(images, ensure_ascii=False),
+                files=json.dumps(files, ensure_ascii=False))
 
 
 def similar_point(left, right):
@@ -229,6 +285,7 @@ def node_detail(conn, node_id):
     if node is None:
         return None
     root = get_root(conn)
+    root_id = root["id"] if root else -1
     kids = children(conn, node["id"])
     node["path"] = path_of(conn, node["id"])
     node["children"] = [
@@ -236,12 +293,14 @@ def node_detail(conn, node_id):
             "id": kid["id"],
             "name": kid["name"],
             "summary": kid["summary"],
+            "level": kid["level"],
             "count": len(children(conn, kid["id"])),
         }
         for kid in kids
     ]
     node["deletable"] = bool(node["parent_id"]) and not kids
-    node["is_root"] = node["id"] == (root["id"] if root else -1)
+    node["is_root"] = node["id"] == root_id
+    node["is_domain"] = node["parent_id"] == root_id
     return node
 
 
@@ -257,8 +316,8 @@ def delete_leaf(conn, node_id):
     return True, ""
 
 
-def store_knowledge(conn, info, image_path):
-    """把 AI 整理结果写入知识树；同一分类下同名节点会被合并。"""
+def store_knowledge(conn, info, attachments=None, force_level=""):
+    """把 AI 整理结果写入知识树；同一领域下同名节点会被合并。"""
     root = get_root(conn)
     root_id = root["id"]
 
@@ -273,6 +332,14 @@ def store_knowledge(conn, info, image_path):
     title = clean_name(info.get("title"))
     points = [str(point).strip() for point in (info.get("points") or []) if str(point).strip()]
     summary = " ".join(str(info.get("summary") or "").split())[:160]
+    level = normalize_level(force_level or info.get("level"))
+
+    images = [item["path"] for item in (attachments or []) if item.get("kind") == "image"]
+    files = [
+        {"path": item["path"], "name": item.get("name") or "", "kind": item.get("kind") or "file"}
+        for item in (attachments or [])
+        if item.get("kind") not in (None, "image")
+    ]
 
     node = find_child(conn, category["id"], title)
     added = len(points)
@@ -283,7 +350,9 @@ def store_knowledge(conn, info, image_path):
             title,
             summary=summary,
             content="\n".join(points),
-            images=[image_path] if image_path else [],
+            images=images,
+            files=files,
+            level=level,
             source="ai",
         )
         action = "created"
@@ -292,16 +361,22 @@ def store_knowledge(conn, info, image_path):
         fields = {"content": merged}
         if not node["summary"] and summary:
             fields["summary"] = summary
+        if force_level or not node["level"]:
+            fields["level"] = level
         update_node(conn, node["id"], **fields)
-        if image_path:
-            append_image(conn, get_node(conn, node["id"]), image_path)
+        append_media(conn, node["id"], attachments)
         node_id = node["id"]
         action = "merged"
+
+    final = get_node(conn, node_id)
+    if final and final["level"]:
+        level = final["level"]
 
     return {
         "node_id": node_id,
         "category": category["name"],
         "title": title,
+        "level": level,
         "points": points,
         "added": added,
         "action": action,
@@ -317,8 +392,9 @@ def knowledge_text(conn, limit=3000):
     for category in children(conn, root["id"]):
         lines.append(f"- {category['name']}")
         for leaf in children(conn, category["id"]):
+            level = f"[{leaf['level']}] " if leaf["level"] else ""
             summary = f"：{leaf['summary']}" if leaf["summary"] else ""
-            lines.append(f"  - {leaf['name']}{summary}")
+            lines.append(f"  - {level}{leaf['name']}{summary}")
             if len("\n".join(lines)) > limit:
                 break
         if len("\n".join(lines)) > limit:

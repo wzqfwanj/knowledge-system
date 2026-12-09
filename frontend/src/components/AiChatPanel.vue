@@ -41,8 +41,18 @@ const props = defineProps({
 const emit = defineEmits(["replied"]);
 
 const MAX_IMAGE = 10 * 1024 * 1024;
+const MAX_FILE = 30 * 1024 * 1024;
+const MAX_ATTACHMENTS = 6;
 const HISTORY_LIMIT = 12;
 const STORE_LIMIT = 100;
+
+const KIND_EXT = {
+  pdf: "doc", docx: "doc", txt: "doc", md: "doc", markdown: "doc",
+  mp3: "audio", wav: "audio", m4a: "audio", ogg: "audio", aac: "audio", flac: "audio", opus: "audio",
+  mp4: "video", mov: "video", webm: "video", mkv: "video", m4v: "video",
+};
+const KIND_LABEL = { doc: "文档", audio: "音频", video: "视频", image: "图片" };
+const ACCEPT = "image/*,.pdf,.docx,.txt,.md,.mp3,.wav,.m4a,.ogg,.aac,.flac,.opus,.mp4,.mov,.webm,.mkv,.m4v";
 
 const apiUrl = computed(() => props.api.trim());
 const historyUrl = computed(() => props.historyApi.trim());
@@ -59,18 +69,19 @@ const uploadRef = ref(null);
 
 const text = ref("");
 const busy = ref(false);
-const attachmentUrl = ref("");
-const attachmentName = ref("");
-let attachment = null;
+/** organize = 整理入库；ask = 基于知识库提问 */
+const mode = ref("organize");
+const attachments = ref([]);
 let seq = 0;
+let attachSeq = 0;
 
 const messages = ref([
   { id: ++seq, role: "assistant", content: props.welcome, changes: [], error: false },
 ]);
 
-/** 有内容（文字或截图）时按钮点亮；发送过程中也保持点亮，避免点下去瞬间变暗闪一下 */
+/** 有内容（文字或附件）时按钮点亮；发送过程中也保持点亮，避免点下去瞬间变暗闪一下 */
 const sendLit = computed(
-  () => busy.value || !!text.value.trim() || !!attachmentUrl.value
+  () => busy.value || !!text.value.trim() || attachments.value.length > 0
 );
 
 const quickAsks = computed(() =>
@@ -196,40 +207,88 @@ watch(messages, persist, { deep: true });
 
 /* ---------- 附件 ---------- */
 
-function releaseAttachment() {
-  if (attachmentUrl.value) {
-    URL.revokeObjectURL(attachmentUrl.value);
-    attachmentUrl.value = "";
+function kindOf(file) {
+  const type = (file.type || "").toLowerCase();
+  if (type.startsWith("image/")) {
+    return "image";
   }
-  attachment = null;
-  attachmentName.value = "";
+  if (type.startsWith("audio/")) {
+    return "audio";
+  }
+  if (type.startsWith("video/")) {
+    return "video";
+  }
+  const ext = (file.name || "").split(".").pop().toLowerCase();
+  return KIND_EXT[ext] || (type === "application/pdf" ? "doc" : "");
+}
+
+function buildName(file, kind) {
+  if (file.name) {
+    return file.name;
+  }
+  const ext = (file.type || "").split("/")[1] || "png";
+  return kind === "image" ? `粘贴的截图.${ext}` : `附件.${ext}`;
+}
+
+function addFiles(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    if (attachments.value.length >= MAX_ATTACHMENTS) {
+      ElMessage.warning(`一次最多发 ${MAX_ATTACHMENTS} 个附件。`);
+      break;
+    }
+    const kind = kindOf(file);
+    if (!kind) {
+      ElMessage.warning("支持图片 / PDF / Word / 文本 / 音频 / 视频。");
+      continue;
+    }
+    if (kind === "image" && file.size > MAX_IMAGE) {
+      ElMessage.warning("图片不能超过 10MB。");
+      continue;
+    }
+    if (kind !== "image" && file.size > MAX_FILE) {
+      ElMessage.warning("文档 / 音频 / 视频不能超过 30MB。");
+      continue;
+    }
+    if (mode.value !== "organize") {
+      mode.value = "organize";
+    }
+    attachments.value.push({
+      id: ++attachSeq,
+      file,
+      name: buildName(file, kind),
+      kind,
+      url: kind === "image" ? URL.createObjectURL(file) : "",
+    });
+  }
+  focusInput();
+}
+
+function removeAttachment(id) {
+  const index = attachments.value.findIndex((item) => item.id === id);
+  if (index < 0) {
+    return;
+  }
+  const [item] = attachments.value.splice(index, 1);
+  if (item.url) {
+    URL.revokeObjectURL(item.url);
+  }
+}
+
+function clearAttachments() {
+  for (const item of attachments.value) {
+    if (item.url) {
+      URL.revokeObjectURL(item.url);
+    }
+  }
+  attachments.value = [];
   if (uploadRef.value) {
     uploadRef.value.clearFiles();
   }
 }
 
-function setAttachment(file) {
-  if (!file) {
-    return;
-  }
-  if (file.type && !file.type.startsWith("image/")) {
-    ElMessage.warning("只支持 PNG / JPG / GIF / WebP 图片。");
-    return;
-  }
-  if (file.size > MAX_IMAGE) {
-    ElMessage.warning("图片不能超过 10MB。");
-    return;
-  }
-  releaseAttachment();
-  attachment = file;
-  attachmentUrl.value = URL.createObjectURL(file);
-  attachmentName.value = file.name || "剪贴板截图";
-  focusInput();
-}
-
 function onUploadChange(uploadFile) {
   if (uploadFile && uploadFile.raw) {
-    setAttachment(uploadFile.raw);
+    addFiles([uploadFile.raw]);
   }
   nextTick(() => {
     if (uploadRef.value) {
@@ -239,9 +298,9 @@ function onUploadChange(uploadFile) {
 }
 
 function onDrop(event) {
-  const file = event.dataTransfer && event.dataTransfer.files[0];
-  if (file) {
-    setAttachment(file);
+  const files = event.dataTransfer && event.dataTransfer.files;
+  if (files && files.length) {
+    addFiles(files);
   }
 }
 
@@ -250,15 +309,18 @@ function onPaste(event) {
   if (!items) {
     return;
   }
+  const files = [];
   for (const item of items) {
-    if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+    if (item.kind === "file") {
       const file = item.getAsFile();
       if (file) {
-        event.preventDefault();
-        setAttachment(file);
-        return;
+        files.push(file);
       }
     }
+  }
+  if (files.length) {
+    event.preventDefault();
+    addFiles(files);
   }
 }
 
@@ -289,10 +351,11 @@ function useSuggestion(item) {
 
 /* ---------- 发送 ---------- */
 
-function mockReply(content, hasImage) {
-  if (hasImage) {
+function mockReply(content, files) {
+  if (files.length) {
+    const kinds = [...new Set(files.map((item) => KIND_LABEL[item.kind] || "附件"))];
     return {
-      reply: "收到截图了。当前是本地模拟回复，接入接口后会返回真实结果。",
+      reply: `收到 ${files.length} 个附件（${kinds.join("、")}）。当前是本地模拟回复，接入接口后会分级整理入库。`,
       changes: [],
     };
   }
@@ -309,10 +372,10 @@ function mockReply(content, hasImage) {
   };
 }
 
-async function requestReply(content, history, file) {
+async function requestReply(content, history, files) {
   if (mockMode.value) {
     await new Promise((resolve) => setTimeout(resolve, 650));
-    return mockReply(content, Boolean(file));
+    return mockReply(content, files);
   }
   if (!apiUrl.value) {
     throw new Error("未配置 api 接口地址");
@@ -321,8 +384,9 @@ async function requestReply(content, history, file) {
   const payload = new FormData();
   payload.append("message", content);
   payload.append("history", JSON.stringify(history));
-  if (file) {
-    payload.append("image", file, file.name || "clipboard.png");
+  payload.append("mode", mode.value);
+  for (const item of files) {
+    payload.append("files", item.file, item.name || "attachment");
   }
 
   const response = await fetch(apiUrl.value, { method: "POST", body: payload });
@@ -343,8 +407,8 @@ async function send() {
     return;
   }
   const content = text.value.trim();
-  const file = attachment;
-  if (!content && !file) {
+  const files = [...attachments.value];
+  if (!content && !files.length) {
     focusInput();
     return;
   }
@@ -353,15 +417,19 @@ async function send() {
     .slice(-HISTORY_LIMIT)
     .map(({ role, content: line }) => ({ role, content: line }));
 
-  addMessage("user", content || "（发送了一张截图）");
+  const summary = content
+    || (files.length === 1
+      ? `（发送了${KIND_LABEL[files[0].kind] || "附件"}）`
+      : `（发送了 ${files.length} 个附件）`);
+  addMessage("user", summary);
   text.value = "";
   busy.value = true;
 
   try {
-    const data = await requestReply(content, history, file);
+    const data = await requestReply(content, history, files);
     addMessage("assistant", data.reply || "服务没有返回内容。", { changes: data.changes });
     emit("replied", data);
-    releaseAttachment();
+    clearAttachments();
   } catch (error) {
     addMessage("assistant", `请求失败：${error.message}`, { error: true });
   } finally {
@@ -377,8 +445,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  if (attachmentUrl.value) {
-    URL.revokeObjectURL(attachmentUrl.value);
+  for (const item of attachments.value) {
+    if (item.url) {
+      URL.revokeObjectURL(item.url);
+    }
   }
 });
 </script>
@@ -393,6 +463,28 @@ onBeforeUnmount(() => {
   >
     <div class="ai-head">
       <h2>{{ title }}</h2>
+      <div class="ai-modes" role="tablist" aria-label="AI 模式">
+        <button
+          type="button"
+          class="ai-mode"
+          :class="{ 'is-active': mode === 'organize' }"
+          role="tab"
+          :aria-selected="mode === 'organize'"
+          @click="mode = 'organize'"
+        >
+          整理
+        </button>
+        <button
+          type="button"
+          class="ai-mode"
+          :class="{ 'is-active': mode === 'ask' }"
+          role="tab"
+          :aria-selected="mode === 'ask'"
+          @click="mode = 'ask'"
+        >
+          提问
+        </button>
+      </div>
     </div>
 
     <el-scrollbar ref="scrollbarRef" class="ai-messages">
@@ -427,25 +519,29 @@ onBeforeUnmount(() => {
     </div>
 
     <form class="ai-composer" @submit.prevent="send">
-      <div v-if="attachmentUrl" class="ai-attach">
-        <el-image
-          class="ai-attach-thumb"
-          :src="attachmentUrl"
-          fit="cover"
-          :preview-src-list="[attachmentUrl]"
-          :hide-on-click-modal="true"
-          preview-teleported
-          alt="待发送截图"
-        />
-        <span class="ai-attach-name">{{ attachmentName }}</span>
-        <el-button
-          class="ai-attach-remove"
-          :icon="Close"
-          circle
-          size="small"
-          aria-label="移除截图"
-          @click="releaseAttachment"
-        />
+      <div v-if="attachments.length" class="ai-attachments">
+        <div v-for="item in attachments" :key="item.id" class="ai-attach">
+          <el-image
+            v-if="item.kind === 'image'"
+            class="ai-attach-thumb"
+            :src="item.url"
+            fit="cover"
+            :preview-src-list="[item.url]"
+            :hide-on-click-modal="true"
+            preview-teleported
+            alt="待发送图片"
+          />
+          <span v-else class="ai-attach-kind">{{ KIND_LABEL[item.kind] || "附件" }}</span>
+          <span class="ai-attach-name">{{ item.name }}</span>
+          <el-button
+            class="ai-attach-remove"
+            :icon="Close"
+            circle
+            size="small"
+            aria-label="移除附件"
+            @click="removeAttachment(item.id)"
+          />
+        </div>
       </div>
 
       <el-input
@@ -466,10 +562,11 @@ onBeforeUnmount(() => {
           class="ai-upload"
           :auto-upload="false"
           :show-file-list="false"
-          accept="image/png,image/jpeg,image/gif,image/webp"
+          :multiple="true"
+          :accept="ACCEPT"
           :on-change="onUploadChange"
         >
-          <el-button :icon="Plus" circle size="small" aria-label="添加截图" />
+          <el-button :icon="Plus" circle size="small" aria-label="添加附件" />
         </el-upload>
 
         <el-button
@@ -516,6 +613,37 @@ onBeforeUnmount(() => {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.12em;
+}
+
+/* 整理 / 提问 */
+.ai-modes {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.ai-mode {
+  padding: 1px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.7;
+  cursor: pointer;
+}
+
+.ai-mode:hover {
+  color: var(--fg);
+}
+
+.ai-mode.is-active {
+  background: var(--hover);
+  color: var(--fg);
 }
 
 /* el-scrollbar 作为消息区：flex 撑满，内部再排消息 */
@@ -703,15 +831,34 @@ onBeforeUnmount(() => {
   color: var(--bg);
 }
 
+.ai-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
 .ai-attach {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 6px;
-  margin-bottom: 6px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--hover);
+}
+
+.ai-attach-kind {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 38px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .ai-attach-thumb {
