@@ -52,6 +52,7 @@ def init_db():
                 content TEXT NOT NULL DEFAULT '',
                 images TEXT NOT NULL DEFAULT '[]',
                 files TEXT NOT NULL DEFAULT '[]',
+                links TEXT NOT NULL DEFAULT '[]',
                 level TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'ai',
                 created_at TEXT NOT NULL,
@@ -65,6 +66,7 @@ def init_db():
         for column, ddl in (
             ("level", "ALTER TABLE nodes ADD COLUMN level TEXT NOT NULL DEFAULT ''"),
             ("files", "ALTER TABLE nodes ADD COLUMN files TEXT NOT NULL DEFAULT '[]'"),
+            ("links", "ALTER TABLE nodes ADD COLUMN links TEXT NOT NULL DEFAULT '[]'"),
         ):
             if column in columns:
                 continue
@@ -106,11 +108,27 @@ def row_to_node(row):
         "content": row["content"],
         "images": json.loads(row["images"] or "[]"),
         "files": json.loads(row["files"] or "[]"),
+        "links": json.loads(row["links"] or "[]"),
         "level": row["level"] or "",
         "source": row["source"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def append_links(conn, node_id, links):
+    """把来源链接挂到节点上（同 URL 只挂一次）。"""
+    node = get_node(conn, node_id)
+    if node is None or not links:
+        return
+    current = list(node["links"])
+    known = {item.get("url") for item in current if isinstance(item, dict)}
+    for item in links:
+        url = (item or {}).get("url")
+        if url and url not in known:
+            current.append({"url": url, "title": item.get("title") or ""})
+            known.add(url)
+    update_node(conn, node_id, links=json.dumps(current, ensure_ascii=False))
 
 
 def normalize_level(value):
@@ -153,11 +171,11 @@ def find_child(conn, parent_id, name):
 
 
 def create_node(conn, parent_id, name, summary="", content="", images=None,
-                files=None, level="", source="ai"):
+                files=None, links=None, level="", source="ai"):
     ts = now_text()
     cur = conn.execute(
-        "INSERT INTO nodes(parent_id, name, summary, content, images, files, level, source, created_at, updated_at)"
-        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO nodes(parent_id, name, summary, content, images, files, links, level, source, created_at, updated_at)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             parent_id,
             clean_name(name),
@@ -165,6 +183,7 @@ def create_node(conn, parent_id, name, summary="", content="", images=None,
             content.strip(),
             json.dumps(images or [], ensure_ascii=False),
             json.dumps(files or [], ensure_ascii=False),
+            json.dumps(links or [], ensure_ascii=False),
             normalize_level(level) if level else "",
             source,
             ts,
@@ -316,7 +335,7 @@ def delete_leaf(conn, node_id):
     return True, ""
 
 
-def store_knowledge(conn, info, attachments=None, force_level=""):
+def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
     """把 AI 整理结果写入知识树；同一领域下同名节点会被合并。"""
     root = get_root(conn)
     root_id = root["id"]
@@ -340,6 +359,11 @@ def store_knowledge(conn, info, attachments=None, force_level=""):
         for item in (attachments or [])
         if item.get("kind") not in (None, "image")
     ]
+    link_items = [
+        {"url": item["url"], "title": item.get("title") or ""}
+        for item in (links or [])
+        if item.get("url")
+    ]
 
     node = find_child(conn, category["id"], title)
     added = len(points)
@@ -352,6 +376,7 @@ def store_knowledge(conn, info, attachments=None, force_level=""):
             content="\n".join(points),
             images=images,
             files=files,
+            links=link_items,
             level=level,
             source="ai",
         )
@@ -365,6 +390,7 @@ def store_knowledge(conn, info, attachments=None, force_level=""):
             fields["level"] = level
         update_node(conn, node["id"], **fields)
         append_media(conn, node["id"], attachments)
+        append_links(conn, node["id"], link_items)
         node_id = node["id"]
         action = "merged"
 

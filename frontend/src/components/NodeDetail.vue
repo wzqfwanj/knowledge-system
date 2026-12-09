@@ -28,6 +28,10 @@ const files = computed(() =>
   (props.node?.files || []).map((file) => ({ ...file, href: "./" + file.path }))
 );
 
+const links = computed(() =>
+  (props.node?.links || []).filter((link) => /^https?:\/\//i.test((link && link.url) || ""))
+);
+
 /** 面包屑从领域开始，不显示根节点「知识体系」 */
 const crumbs = computed(() => (props.node?.path || []).slice(1));
 
@@ -151,6 +155,20 @@ async function remove() {
           preview-teleported
           alt="知识来源截图"
         />
+      </div>
+
+      <div v-if="links.length" class="links">
+        <a
+          v-for="link in links"
+          :key="link.url"
+          class="attachment"
+          :href="link.url"
+          target="_blank"
+          rel="noopener"
+        >
+          <span class="attachment-kind">链接</span>
+          <span class="attachment-name">{{ link.title || link.url }}</span>
+        </a>
       </div>
 
       <div v-if="files.length" class="attachments">
@@ -356,6 +374,13 @@ async function remove() {
 }
 
 .attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.links {
   display: flex;
   flex-direction: column;
   gap: 6px;

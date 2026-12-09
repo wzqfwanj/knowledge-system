@@ -216,6 +216,7 @@ def organize_mode(message, uploads):
     media_parts = []
     texts = []
     attachments = []
+    links_meta = []
 
     try:
         for upload in uploads[:MAX_ATTACHMENTS]:
@@ -243,6 +244,7 @@ def organize_mode(message, uploads):
 
         for url in urls[: ai.MAX_URLS]:
             title, text = ai.fetch_url_text(url)
+            links_meta.append({"url": url, "title": title})
             texts.append((f"链接 {url}" + (f"（{title}）" if title else ""), text))
 
         if not media_parts and not texts:
@@ -257,6 +259,12 @@ def organize_mode(message, uploads):
         sources = [f"文件：{item['name']}（{item['kind']}）" for item in attachments]
         sources += [f"链接：{url}" for url in urls[: ai.MAX_URLS]]
         items = ai.organize(media_parts, texts, instruction, categories, sources)
+        # 等级兜底：没有用户明确指定时，只按来源权威性落成「高级（官方）/中级（第三方）」，
+        # 避免模型自由发挥出「顶级 / 初级」。
+        if not requested_level:
+            for item in items:
+                level = str(item.get("level") or "")
+                item["level"] = "高级" if level in ("高级", "顶级") else "中级"
     except ai.AIError as error:
         return fail(str(error), 400 if "暂不支持" in str(error) or "太大" in str(error) else 502)
     except Exception:
@@ -274,7 +282,9 @@ def organize_mode(message, uploads):
     try:
         with open_db() as conn:
             results = [
-                db.store_knowledge(conn, item, attachments, force_level=requested_level)
+                db.store_knowledge(
+                    conn, item, attachments, links=links_meta, force_level=requested_level
+                )
                 for item in items
             ]
             point_counts = {}
@@ -320,6 +330,8 @@ def organize_mode(message, uploads):
                 f"「{result['category']}」下已有「{result['title']}」（{level_text}），"
                 "这份内容之前都收录过了，没有重复入库。"
             )
+        if links_meta:
+            reply += " 原链接已附在这条知识点上。"
     else:
         level_text = "、".join(f"{level} {count} 条" for level, count in level_counts.items())
         reply = f"已按分级整理 {len(results)} 条（{level_text}），归入「{'、'.join(domains)}」。"
