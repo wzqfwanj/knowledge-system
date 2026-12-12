@@ -57,7 +57,7 @@ async function remove() {
   }
   try {
     await ElMessageBox.confirm(
-      `删除「${props.node.name}」？删除后不可恢复（原文件仍保留在服务器上）。`,
+      `删除「${props.node.name}」？删除为软删除（可在回收站恢复），默认不级联删除子节点。`,
       "删除知识点",
       { confirmButtonText: "删除", cancelButtonText: "取消", type: "warning" }
     );

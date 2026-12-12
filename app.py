@@ -1,12 +1,15 @@
 """知识体系 · 后端（Flask）
 
-- /api/tree            领域/知识点
-- /api/node/<id>       节点详情
-- DELETE /api/node/<id> 删除知识点
+- /api/tree            领域/知识点（默认过滤软删除）
+- /api/node/<id>       节点详情（软删除的 404）
+- DELETE /api/node/<id> 软删除知识点（?cascade=1 才级联删子节点）
+- GET /api/trash       回收站（软删除节点列表）
+- POST /api/node/<id>/restore 恢复软删除节点（?cascade=1 恢复子节点）
 - /api/ai/chat         AI 对话：
                        mode=organize（默认带附件/链接）：把 图片 / 文件 / 链接 / 文本 / 音频 / 视频
                        按 初级/中级/高级/顶级 分级整理入库
                        mode=ask：基于知识库回答
+                       另外支持「删除 XX」的 AI 删除流程（候选确认 → 级联确认 → 软删除）
 - /uploads/<file>      原始附件
 - /static/<file>       前端构建产物
 """
@@ -16,9 +19,10 @@ import json
 import logging
 import os
 import re
+import uuid
 from contextlib import contextmanager
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, g, jsonify, request, send_from_directory
 
 import ai
 import db
@@ -72,6 +76,30 @@ def open_db():
 
 def fail(message, status=400):
     return jsonify({"error": message}), status
+
+
+@app.after_request
+def ensure_chat_session(response):
+    """AI 删除确认流程要靠会话 cookie 记住待确认状态。"""
+    session_id = getattr(g, "chat_session_id", "")
+    if session_id:
+        response.set_cookie(
+            "knowledge_chat_sid",
+            session_id,
+            max_age=30 * 24 * 3600,
+            httponly=True,
+            samesite="Lax",
+            path="/",
+        )
+    return response
+
+
+def chat_session_id():
+    session_id = request.cookies.get("knowledge_chat_sid") or getattr(g, "chat_session_id", "")
+    if not session_id:
+        session_id = uuid.uuid4().hex
+    g.chat_session_id = session_id
+    return session_id
 
 
 @app.errorhandler(413)
@@ -134,11 +162,48 @@ def api_node(node_id):
 
 @app.delete("/api/node/<int:node_id>")
 def api_delete_node(node_id):
+    cascade = (request.args.get("cascade") or "").lower() in ("1", "true", "yes")
     with open_db() as conn:
-        ok, message = db.delete_leaf(conn, node_id)
+        ok, message, deleted, child_count = db.soft_delete(conn, node_id, cascade=cascade)
     if not ok:
-        return fail(message, 400)
-    return jsonify({"ok": True})
+        if child_count:
+            return fail(f"其下有 {child_count} 个子节点，默认不级联删除；确认级联请传 cascade=1。", 400)
+        return fail(message or "删除失败。", 400)
+    return jsonify({"ok": True, "deleted": deleted, "count": len(deleted), "cascade": cascade})
+
+
+@app.get("/api/trash")
+def api_trash():
+    with open_db() as conn:
+        items = db.list_deleted(conn)
+    return jsonify(
+        {
+            "items": [
+                {
+                    "id": item["id"],
+                    "name": item["name"],
+                    "level": item["level"],
+                    "domain": item["parent_name"],
+                    "deleted_at": item["deleted_at"],
+                    "children": item["deleted_children"],
+                }
+                for item in items
+            ]
+        }
+    )
+
+
+@app.post("/api/node/<int:node_id>/restore")
+def api_restore_node(node_id):
+    cascade = (request.args.get("cascade") or "").lower() in ("1", "true", "yes")
+    with open_db() as conn:
+        ok, message, restored, parent_deleted = db.restore_node(conn, node_id, cascade=cascade)
+    if not ok:
+        return fail(message or "恢复失败。", 400)
+    payload = {"ok": True, "restored": restored, "count": len(restored), "cascade": cascade}
+    if parent_deleted:
+        payload["note"] = "上级节点仍在回收站，恢复上级后才会重新出现在列表里。"
+    return jsonify(payload)
 
 
 # ---------- AI ----------
@@ -336,6 +401,165 @@ def organize_mode(message, uploads):
     return jsonify({"reply": reply, "changes": changes})
 
 
+# ---------- AI 删除确认流程 ----------
+
+DELETE_WORDS = re.compile(r"(删除|删掉|移除|删了|删一下|清除|去掉)")
+CONFIRM_RE = re.compile(r"^(确认删除|确认|确定|执行删除|执行|删吧|删除吧|是的|好的|ok|OK)$")
+CANCEL_RE = re.compile(r"^(取消|算了|不删|不用了|撤销|放弃)$")
+CASCADE_RE = re.compile(r"(一并删除|级联删除|级联|连同子节点|全部删除|都删|一起删)")
+
+
+def _target_line(node):
+    domain = node.get("domain") or "领域"
+    level = node.get("level") or ""
+    suffix = f"（{level}）" if level else ""
+    return f"{node['id']} | {domain} | {node['name']}{suffix}"
+
+
+def _execute_delete(conn, session_id, targets, cascade):
+    deleted = []
+    for target in targets:
+        ok, message, ids, _child_count = db.soft_delete(conn, target["id"], cascade=cascade)
+        if ok:
+            deleted.extend(ids)
+        else:
+            logger.info("delete skipped id=%s reason=%s", target["id"], message)
+    db.clear_pending(conn, session_id)
+    seen = set()
+    unique = [nid for nid in deleted if not (nid in seen or seen.add(nid))]
+    if not unique:
+        return jsonify({"reply": "没有删除任何节点（可能已经不存在了）。", "changes": []})
+    lines = ["已删除（软删除，可在回收站恢复）："]
+    lines.extend(f"- {_target_line(target)}" for target in targets)
+    extra = len(unique) - len(targets)
+    if extra > 0:
+        lines.append(f"（另含 {extra} 个子节点）")
+    lines.append("恢复方式：GET /api/trash 查看回收站，POST /api/node/<id>/restore 恢复。")
+    return jsonify({"reply": "\n".join(lines), "changes": []})
+
+
+def _save_stage(conn, session_id, stage, targets, batch):
+    db.save_pending(
+        conn,
+        session_id,
+        stage,
+        {"ids": [target["id"] for target in targets], "batch": batch},
+    )
+
+
+def _handle_pending(conn, session_id, pending, is_cascade):
+    payload = pending.get("payload") or {}
+    stage = pending.get("stage") or "confirm"
+    ids = []
+    for value in payload.get("ids") or []:
+        try:
+            ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    active = {node["id"]: node for node in db.active_nodes(conn)}
+    targets = [active[i] for i in ids if i in active]
+    if not targets:
+        db.clear_pending(conn, session_id)
+        return jsonify({"reply": "这些节点已经不存在了，已取消本次删除。", "changes": []})
+    batch = bool(payload.get("batch")) or len(targets) > 1
+    with_children = [t for t in targets if (t.get("children") or 0)]
+
+    if stage == "confirm":
+        if is_cascade:
+            return jsonify({"reply": "请先回复「确认删除」确认要删的节点；需要级联时我会再单独问。", "changes": []})
+        if batch:
+            _save_stage(conn, session_id, "batch2", targets, True)
+            lines = [f"将删除以下 {len(targets)} 个节点（批量操作，需二次确认）："]
+            lines.extend(f"- {_target_line(target)}" for target in targets)
+            lines.append("再次回复「确认删除」执行；回复「取消」放弃。")
+            return jsonify({"reply": "\n".join(lines), "changes": []})
+        if with_children:
+            _save_stage(conn, session_id, "cascade", targets, False)
+            target = targets[0]
+            lines = [
+                f"「{target['name']}」其下有 {target.get('children') or 0} 个子节点。",
+                "默认不级联删除。回复「一并删除」确认连同子节点一起软删除；回复「取消」放弃。",
+            ]
+            return jsonify({"reply": "\n".join(lines), "changes": []})
+        return _execute_delete(conn, session_id, targets, cascade=False)
+
+    if stage == "batch2":
+        if is_cascade:
+            return jsonify({"reply": "批量删除请回复「确认删除」执行；需要级联时我会再单独问。", "changes": []})
+        if with_children:
+            _save_stage(conn, session_id, "cascade_batch", targets, True)
+            lines = ["其中这些节点还有子节点："]
+            lines.extend(
+                f"- {_target_line(target)}（{target.get('children')} 个子节点）"
+                for target in with_children
+            )
+            lines.append("回复「一并删除」确认级联删除全部；回复「取消」放弃。")
+            return jsonify({"reply": "\n".join(lines), "changes": []})
+        return _execute_delete(conn, session_id, targets, cascade=False)
+
+    if stage in ("cascade", "cascade_batch"):
+        if not is_cascade:
+            return jsonify({"reply": "请回复「一并删除」确认级联删除，或回复「取消」放弃。", "changes": []})
+        return _execute_delete(conn, session_id, targets, cascade=True)
+
+    db.clear_pending(conn, session_id)
+    return jsonify({"reply": "删除状态异常，已重置，请重新说一次要删除什么。", "changes": []})
+
+
+def delete_dialog(session_id, message):
+    """AI 删除流程；不是删除相关对话时返回 None（继续走普通问答/整理）。"""
+    text = (message or "").strip()
+    if not text:
+        return None
+    is_confirm = bool(CONFIRM_RE.match(text))
+    is_cancel = bool(CANCEL_RE.match(text))
+    is_cascade = bool(CASCADE_RE.search(text))
+    with open_db() as conn:
+        pending = db.get_pending(conn, session_id)
+        if pending:
+            if is_cancel:
+                db.clear_pending(conn, session_id)
+                return jsonify({"reply": "已取消删除，没有删除任何节点。", "changes": []})
+            if is_confirm or is_cascade:
+                return _handle_pending(conn, session_id, pending, is_cascade)
+            db.clear_pending(conn, session_id)
+        if not DELETE_WORDS.search(text) or len(text) > 200:
+            return None
+        nodes = db.active_nodes(conn)
+    if not nodes:
+        return jsonify({"reply": "知识库里目前没有可删除的节点。", "changes": []})
+    try:
+        parsed = ai.parse_delete_targets(text, nodes)
+    except ai.AIError as error:
+        logger.warning("delete parse failed: %s", error)
+        return fail(str(error), 502)
+    if not parsed.get("delete"):
+        return None
+    by_id = {node["id"]: node for node in nodes}
+    targets = [by_id[i] for i in parsed.get("ids") or [] if i in by_id]
+    if not targets:
+        return jsonify(
+            {"reply": "没找到与标题 / 领域匹配的节点，可以说得更具体一点。", "changes": []}
+        )
+    with open_db() as conn:
+        _save_stage(conn, session_id, "confirm", targets, len(targets) > 1)
+    lines = ["找到这些节点："]
+    lines.extend(
+        f"- {_target_line(target)}"
+        + (f"（其下有 {target['children']} 个子节点）" if target.get("children") else "")
+        for target in targets
+    )
+    lines.append("")
+    lines.append("确认删除请回复「确认删除」；取消请回复「取消」。")
+    if len(targets) > 1:
+        lines.append("这次命中多个节点，会再确认一次。")
+    changes = [
+        {"label": f"{target['id']} · {target['name']}", "href": f"#/n/{target['id']}"}
+        for target in targets[:6]
+    ]
+    return jsonify({"reply": "\n".join(lines), "changes": changes})
+
+
 @app.post("/api/ai/chat")
 def api_ai_chat():
     message = (request.form.get("message") or "").strip()[:6000]
@@ -346,6 +570,11 @@ def api_ai_chat():
     legacy = request.files.get("image")
     if legacy is not None and legacy.filename:
         uploads.append(legacy)
+
+    if not uploads:
+        dialog = delete_dialog(chat_session_id(), message)
+        if dialog is not None:
+            return dialog
 
     urls = ai.extract_urls(message)
     if not mode:

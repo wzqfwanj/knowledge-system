@@ -812,6 +812,54 @@ def organize(media_parts, texts, instruction, categories, sources=None):
     return items
 
 
+# ---------- 删除意图解析（AI 删除工具） ----------
+
+
+DELETE_SYSTEM = """你是知识库的「删除意图解析器」。用户会在对话里要求删除知识节点（领域或知识点）。
+下面是当前未删除的节点列表（id | 领域 | 标题 | 等级）：
+{node_lines}
+
+只输出一个 JSON 对象（不要 markdown、不要解释），结构：
+{{"delete": true/false, "ids": [要删除的节点 id], "reason": "一句话说明"}}
+
+规则：
+1. 只有用户明确表达「删除 / 删掉 / 移除 / 清理」并指向上面列表里的节点时，delete=true。
+2. 按标题 / 领域 / 语义匹配；不确定的节点不要选，宁可不删。
+3. 匹配不到任何节点时 delete=false、ids=[]。
+4. 用户说「这些 / 全部」时，只选语义上对应的节点，不要扩大范围。"""
+
+
+def parse_delete_targets(message, nodes):
+    """让模型把「删除 XX」解析成节点 id 列表；返回 {"delete", "ids", "reason"}。"""
+    node_lines = "\n".join(
+        f"{node['id']} | {node.get('domain') or '领域'} | {node['name']} | {node.get('level') or ''}"
+        for node in nodes
+    ) or "（无）"
+    prompt = DELETE_SYSTEM.format(node_lines=node_lines)
+    model = os.environ.get("KNOWLEDGE_TEXT_MODEL", "qwen-plus")
+    answer = chat(
+        [{"role": "system", "content": prompt}, {"role": "user", "content": message}],
+        model,
+        max_tokens=400,
+        temperature=0,
+    )
+    parsed = extract_json(answer) or {}
+    valid_ids = {node["id"] for node in nodes}
+    ids = []
+    for value in parsed.get("ids") or []:
+        try:
+            node_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if node_id in valid_ids and node_id not in ids:
+            ids.append(node_id)
+    return {
+        "delete": bool(parsed.get("delete")) and bool(ids),
+        "ids": ids[:10],
+        "reason": " ".join(str(parsed.get("reason") or "").split())[:100],
+    }
+
+
 # ---------- 问答 ----------
 
 

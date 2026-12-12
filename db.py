@@ -1,9 +1,12 @@
 """SQLite 存储层：知识节点树。
 
-表结构：nodes(id, parent_id, name, summary, content, images, source, created_at, updated_at)
+表结构：nodes(id, parent_id, name, summary, content, images, files, links, level,
+              source, deleted_at, created_at, updated_at)
 - parent_id 为 NULL 的是根节点（知识体系）
-- images 是 JSON 数组，存 uploads/ 下的相对路径
-- content 是纯文本，一行一个知识点（前端按行渲染成列表）
+- images / files / links 是 JSON 数组
+- content 是旧版「知识点」文本（已不再生成/渲染，历史数据可能仍在）
+- deleted_at 为空表示正常；非空表示软删除（可恢复），列表/接口默认过滤
+- pending_deletions：AI 删除确认流程的待确认状态（按会话 cookie 隔离）
 """
 
 import json
@@ -55,9 +58,17 @@ def init_db():
                 links TEXT NOT NULL DEFAULT '[]',
                 level TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'ai',
+                deleted_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (parent_id) REFERENCES nodes(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS pending_deletions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                payload TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
             );
             """
         )
@@ -67,6 +78,7 @@ def init_db():
             ("level", "ALTER TABLE nodes ADD COLUMN level TEXT NOT NULL DEFAULT ''"),
             ("files", "ALTER TABLE nodes ADD COLUMN files TEXT NOT NULL DEFAULT '[]'"),
             ("links", "ALTER TABLE nodes ADD COLUMN links TEXT NOT NULL DEFAULT '[]'"),
+            ("deleted_at", "ALTER TABLE nodes ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''"),
         ):
             if column in columns:
                 continue
@@ -111,6 +123,7 @@ def row_to_node(row):
         "links": json.loads(row["links"] or "[]"),
         "level": row["level"] or "",
         "source": row["source"],
+        "deleted_at": row["deleted_at"] or "",
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -153,18 +166,19 @@ def get_node(conn, node_id):
     return row_to_node(row) if row else None
 
 
-def children(conn, node_id):
-    return rows(
-        conn,
-        "SELECT * FROM nodes WHERE parent_id = ? ORDER BY id",
-        (node_id,),
-    )
+def children(conn, node_id, include_deleted=False):
+    sql = "SELECT * FROM nodes WHERE parent_id = ?"
+    if not include_deleted:
+        sql += " AND deleted_at = ''"
+    sql += " ORDER BY id"
+    return rows(conn, sql, (node_id,))
 
 
 def find_child(conn, parent_id, name):
-    """按名称在同级里查找（忽略首尾空格）。"""
+    """按名称在同级里查找（忽略首尾空格，只找未删除的）。"""
     row = conn.execute(
-        "SELECT * FROM nodes WHERE parent_id = ? AND trim(name) = ? ORDER BY id LIMIT 1",
+        "SELECT * FROM nodes WHERE parent_id = ? AND trim(name) = ? AND deleted_at = ''"
+        " ORDER BY id LIMIT 1",
         (parent_id, name.strip()),
     ).fetchone()
     return row_to_node(row) if row else None
@@ -301,7 +315,7 @@ def tree(conn):
 
 def node_detail(conn, node_id):
     node = get_node(conn, node_id)
-    if node is None:
+    if node is None or node["deleted_at"]:
         return None
     root = get_root(conn)
     root_id = root["id"] if root else -1
@@ -323,16 +337,131 @@ def node_detail(conn, node_id):
     return node
 
 
-def delete_leaf(conn, node_id):
+def soft_delete(conn, node_id, cascade=False):
+    """软删除节点（可恢复）。有子节点时默认不级联，返回需要确认的信息。
+
+    返回 (ok, message, deleted_ids, child_count)：
+    - 有子节点且 cascade=False：ok=False，message 提示子节点数，不删除任何东西
+    - cascade=True：节点 + 全部子孙一起软删除
+    """
+    node = get_node(conn, node_id)
+    if node is None or node["deleted_at"]:
+        return False, "节点不存在或已删除", [], 0
+    if node["parent_id"] is None:
+        return False, "根节点不能删除", [], 0
+    active_kids = children(conn, node_id)
+    if active_kids and not cascade:
+        return False, f"其下有 {len(active_kids)} 个子节点，未删除", [], len(active_kids)
+
+    ids = [node_id]
+
+    def collect(parent_id):
+        for kid in children(conn, parent_id):
+            ids.append(kid["id"])
+            collect(kid["id"])
+
+    if cascade:
+        collect(node_id)
+
+    ts = now_text()
+    placeholders = ",".join("?" for _ in ids)
+    conn.execute(
+        f"UPDATE nodes SET deleted_at = ? WHERE id IN ({placeholders})",
+        (ts, *ids),
+    )
+    return True, "", ids, len(active_kids)
+
+
+def restore_node(conn, node_id, cascade=False):
+    """恢复软删除的节点；返回 (ok, message, restored_ids, parent_deleted)。"""
     node = get_node(conn, node_id)
     if node is None:
-        return False, "节点不存在"
-    if node["parent_id"] is None:
-        return False, "根节点不能删除"
-    if children(conn, node_id):
-        return False, "还有子节点，请先删除子节点"
-    conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
-    return True, ""
+        return False, "节点不存在", [], False
+    if not node["deleted_at"]:
+        return False, "该节点没有被删除", [], False
+
+    ids = [node_id]
+
+    def collect(parent_id):
+        for kid in children(conn, parent_id, include_deleted=True):
+            ids.append(kid["id"])
+            collect(kid["id"])
+
+    if cascade:
+        collect(node_id)
+
+    placeholders = ",".join("?" for _ in ids)
+    conn.execute(
+        f"UPDATE nodes SET deleted_at = '' WHERE id IN ({placeholders})",
+        tuple(ids),
+    )
+    parent_deleted = False
+    if node["parent_id"]:
+        parent = get_node(conn, node["parent_id"])
+        parent_deleted = bool(parent and parent["deleted_at"])
+    return True, "", ids, parent_deleted
+
+
+def list_deleted(conn):
+    """回收站：按删除时间倒序列出软删除的节点。"""
+    result = []
+    for row in rows(
+        conn,
+        "SELECT n.*, p.name AS parent_name FROM nodes n"
+        " LEFT JOIN nodes p ON n.parent_id = p.id"
+        " WHERE n.deleted_at != '' ORDER BY n.deleted_at DESC, n.id",
+    ):
+        node = row_to_node(row)
+        node["parent_name"] = row["parent_name"] or ""
+        node["deleted_children"] = len(children(conn, node["id"], include_deleted=True))
+        result.append(node)
+    return result
+
+
+def active_nodes(conn):
+    """所有未删除节点（含领域），供 AI 删除匹配用。"""
+    result = []
+    root = get_root(conn)
+    if root is None:
+        return result
+    for category in children(conn, root["id"]):
+        result.append(
+            {"id": category["id"], "name": category["name"], "level": "",
+             "domain": "", "parent_id": root["id"], "children": len(children(conn, category["id"]))}
+        )
+        for leaf in children(conn, category["id"]):
+            result.append(
+                {"id": leaf["id"], "name": leaf["name"], "level": leaf["level"],
+                 "domain": category["name"], "parent_id": category["id"], "children": 0}
+            )
+    return result
+
+
+# ---------- AI 删除确认流程的待确认状态 ----------
+
+
+def save_pending(conn, session_id, stage, payload):
+    conn.execute("DELETE FROM pending_deletions WHERE session_id = ?", (session_id,))
+    conn.execute(
+        "INSERT INTO pending_deletions(session_id, stage, payload, created_at) VALUES(?, ?, ?, ?)",
+        (session_id, stage, json.dumps(payload, ensure_ascii=False), now_text()),
+    )
+
+
+def get_pending(conn, session_id):
+    row = conn.execute(
+        "SELECT * FROM pending_deletions WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"id": row["id"], "stage": row["stage"],
+            "payload": json.loads(row["payload"] or "{}"),
+            "created_at": row["created_at"]}
+
+
+def clear_pending(conn, session_id):
+    conn.execute("DELETE FROM pending_deletions WHERE session_id = ?", (session_id,))
 
 
 def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
