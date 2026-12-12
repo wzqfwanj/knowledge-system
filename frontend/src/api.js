@@ -31,10 +31,6 @@ export function fetchNode(id) {
   return request(`/node/${id}`);
 }
 
-export function removeNode(id) {
-  return request(`/node/${id}`, { method: "DELETE" });
-}
-
 /** 后端存的 "uploads/xxx.png" → 页面相对地址 "./uploads/xxx.png" */
 export function imageUrl(path) {
   return path ? `./${path}` : "";

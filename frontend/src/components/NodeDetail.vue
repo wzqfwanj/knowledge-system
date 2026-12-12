@@ -1,19 +1,16 @@
 <script setup>
-import { computed, ref } from "vue";
-import { ElMessage, ElMessageBox } from "element-plus";
-import { imageUrl, removeNode } from "../api";
+import { computed } from "vue";
+import { imageUrl } from "../api";
 
 const props = defineProps({
   node: { type: Object, default: null },
   loading: { type: Boolean, default: false },
 });
 
-const emit = defineEmits(["select", "deleted"]);
+const emit = defineEmits(["select"]);
 
 const LEVELS = ["初级", "中级", "高级", "顶级"];
 const KIND_LABEL = { doc: "文档", audio: "音频", video: "视频", image: "图片", file: "附件" };
-
-const busy = ref(false);
 
 const images = computed(() => (props.node?.images || []).map(imageUrl));
 
@@ -49,31 +46,6 @@ function goTo(id) {
 
 function kindLabel(kind) {
   return KIND_LABEL[kind] || "附件";
-}
-
-async function remove() {
-  if (!props.node || busy.value) {
-    return;
-  }
-  try {
-    await ElMessageBox.confirm(
-      `删除「${props.node.name}」？删除为软删除（可在回收站恢复），默认不级联删除子节点。`,
-      "删除知识点",
-      { confirmButtonText: "删除", cancelButtonText: "取消", type: "warning" }
-    );
-  } catch {
-    return;
-  }
-  busy.value = true;
-  try {
-    await removeNode(props.node.id);
-    ElMessage.success("已删除");
-    emit("deleted", props.node.parent_id);
-  } catch (error) {
-    ElMessage.error(error.message);
-  } finally {
-    busy.value = false;
-  }
 }
 </script>
 
@@ -164,10 +136,6 @@ async function remove() {
           <span class="attachment-kind">{{ kindLabel(file.kind) }}</span>
           <span class="attachment-name">{{ file.name || file.path.split("/").pop() }}</span>
         </a>
-      </div>
-
-      <div v-if="node.deletable && !node.is_domain" class="danger-zone">
-        <el-button size="small" :loading="busy" @click="remove">删除这个知识点</el-button>
       </div>
     </template>
 
@@ -368,11 +336,5 @@ async function remove() {
 
 .attachment:hover .attachment-name {
   text-decoration-color: var(--fg);
-}
-
-.danger-zone {
-  margin-top: 20px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
 }
 </style>

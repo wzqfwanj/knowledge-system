@@ -79,15 +79,6 @@ async function onReplied(data) {
   }
 }
 
-async function onDeleted(parentId) {
-  try {
-    await loadTree();
-  } catch {
-    /* 忽略 */
-  }
-  await select(parentId || (tree.value && tree.value.id));
-}
-
 function onHashChange() {
   const id = hashId();
   if (id && id !== currentId.value) {
@@ -138,7 +129,6 @@ onBeforeUnmount(() => {
           :node="node"
           :loading="loadingNode"
           @select="select"
-          @deleted="onDeleted"
         />
       </section>
 
