@@ -39,7 +39,7 @@
 | --- | --- | --- | --- |
 | 图片 | png / jpg / gif / webp / bmp | 10MB | 视觉模型直接看图整理 |
 | 文档 | pdf / docx / txt / md | 20MB | 本地抽取文字后整理（扫描版 PDF 无文字层不支持） |
-| 链接 | http / https | — | 服务端抓取静态 HTML 正文判断领域 / 等级，并把原链接挂在知识点上（浏览器请求头；B 站走官方公开接口；不执行 JS、需登录的页面不行） |
+| 链接 | http / https | — | 服务端先抓静态 HTML，正文太短 / 空壳（SPA）时用 `/pw/` 无头浏览器渲染兜底（浏览器请求头；B 站走官方公开接口；需登录的页面仍抓不到） |
 | 音频 | mp3 / wav / m4a / ogg / aac / flac | 30MB | 多模态模型听音频后整理 |
 | 视频 | mp4 / mov / webm / mkv | 30MB | 多模态模型看视频后整理 |
 
@@ -98,6 +98,8 @@ npm run dev
 | `BAILIAN_BASE_URL` | 兼容网关地址，形如 `https://llm-xxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` |
 | `KNOWLEDGE_MM_MODEL` | 图 / 音频 / 视频整理模型，默认 `qwen3.5-omni-plus` |
 | `KNOWLEDGE_TEXT_MODEL` | 纯文本整理 / 问答模型，默认 `qwen-plus` |
+| `KNOWLEDGE_PW_RENDER` | 是否用无头浏览器兜底渲染 SPA 页面，默认 `1` 开 |
+| `KNOWLEDGE_PW_URL` | `/pw/` 渲染服务地址，默认 `http://127.0.0.1:18003` |
 
 本地放 `.env`；服务器放 `/opt/knowledge/.env`（systemd `EnvironmentFile` 注入，权限 600）。
 `.env`、`data/` 都在 `.gitignore` 里，不会提交。
@@ -141,7 +143,8 @@ bash deploy/deploy.sh     # 构建前端 → scp 后端/dist/.env → systemctl 
 
 ## 已知取舍（最小实现）
 
-- 链接只抓静态 HTML 正文：不执行 JS，登录墙 / 单页应用抓不到
+- 链接默认只抓静态 HTML 正文；正文太短 / 是 SPA 空壳时用 `/pw/` 无头浏览器渲染兜底
+  （超时 45s，失败降级为静态结果并落日志），仍拿不到时会提示改用截图 / 正文。
 - 扫描版 PDF 没有文字层，抽不出文字（需要 OCR，后续再加）
 - 音视频直接交给多模态模型，大文件会慢，且单条限制 30MB
 - 领域（标签）目前只能由 AI 建；要手动增删领域，后续再加

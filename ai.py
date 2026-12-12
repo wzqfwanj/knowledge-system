@@ -29,6 +29,13 @@ MAX_DOC_CHARS = 12000
 MAX_URL_CHARS = 6000
 MAX_URLS = 2
 
+# 静态抓取失败 / 文本过短时，用现成的无头浏览器渲染服务 /pw/ 兜底
+PW_RENDER = (os.environ.get("KNOWLEDGE_PW_RENDER", "1").strip().lower()
+             not in ("0", "false", "off", "no"))
+PW_URL = (os.environ.get("KNOWLEDGE_PW_URL") or "http://127.0.0.1:18003").rstrip("/")
+PW_STATIC_MIN = int(os.environ.get("KNOWLEDGE_PW_STATIC_MIN", "400"))
+PW_TIMEOUT = int(os.environ.get("KNOWLEDGE_PW_TIMEOUT", "45"))
+
 logger = logging.getLogger("knowledge")
 
 # 通用抓取用的浏览器请求头（很多站点会按 UA / Accept-Language 反爬，412/403）
@@ -533,6 +540,46 @@ def _bilibili_meta(url):
     return title, "\n".join(lines)
 
 
+# ---------- /pw/ 无头浏览器渲染兜底 ----------
+
+
+def _pw_render(url, wait_ms, timeout):
+    """调用现成的 /pw/ 无头浏览器服务渲染页面，返回 (text, title, error)。
+
+    /pw/run 是机器间的无头浏览器 API（本机 127.0.0.1:18003 免 SSO）：
+    POST {"actions":[{"action":"navigate","url":...},{"action":"wait","ms":...},{"action":"extract"}]}
+    取 results[-1].text 作为渲染后的正文。
+    """
+    payload = {
+        "actions": [
+            {"action": "navigate", "url": url},
+            {"action": "wait", "ms": wait_ms},
+            {"action": "extract"},
+        ]
+    }
+    request = urllib.request.Request(
+        PW_URL + "/pw/run",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=max(5, timeout)) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError,
+            ValueError, json.JSONDecodeError) as error:
+        return "", "", f"{type(error).__name__}: {str(error)[:120]}"
+    results = data.get("results") or []
+    title = ""
+    for item in results:
+        if isinstance(item, dict) and item.get("title") and not title:
+            title = " ".join(str(item["title"]).split())[:80]
+    text = ""
+    if results and isinstance(results[-1], dict):
+        text = str(results[-1].get("text") or "").strip()
+    return text, title, ""
+
+
 def fetch_url_text(url):
     """抓网页正文（不执行 JS，只取静态 HTML 文本；优先 <article>/<main>）。
 
@@ -596,6 +643,51 @@ def fetch_url_text(url):
         raise AIError("链接抓取失败，请检查链接或稍后再试。") from error
 
     text = text[:MAX_URL_CHARS]
+    static_len = len(text)
+
+    # 静态抓取拿到的文本太短 / 像空壳（SPA）时，用 /pw/ 无头浏览器渲染兜底；
+    # 渲染失败只记日志，保留静态结果，不把整个抓取搞挂。
+    if PW_RENDER and (static_len < PW_STATIC_MIN or _looks_dead(title, text)):
+        if site in STRICT_SITES:
+            logger.info("url render host=%s skipped=strict_site site=%s", host, site)
+        else:
+            render_started = time.time()
+            deadline = render_started + PW_TIMEOUT
+            render_text = ""
+            render_title = ""
+            render_reason = ""
+            used_wait = ""
+            render_used = False
+            for wait_ms in (2500, 8000):
+                remaining = deadline - time.time()
+                if remaining < 5:
+                    render_reason = render_reason or "timeout_budget"
+                    break
+                used_wait = str(wait_ms)
+                render_text, render_title, render_error = _pw_render(
+                    safe_url, wait_ms, min(45, remaining)
+                )
+                if render_error:
+                    render_reason = render_error
+                if len(render_text) >= PW_STATIC_MIN and not _looks_dead(render_title, render_text):
+                    text = render_text[:MAX_URL_CHARS]
+                    if render_title and (not title or len(title) < 6):
+                        title = render_title
+                    render_used = True
+                    break
+                render_reason = render_reason or "render_text_too_short"
+            elapsed = time.time() - render_started
+            if render_used:
+                logger.info(
+                    "url render host=%s used=True elapsed=%.1fs static_len=%d render_len=%d wait_ms=%s",
+                    host, elapsed, static_len, len(text), used_wait,
+                )
+            else:
+                logger.warning(
+                    "url render host=%s used=False elapsed=%.1fs static_len=%d render_len=%d reason=%s",
+                    host, elapsed, static_len, len(render_text), render_reason or "unknown",
+                )
+
     if site and (len(text) < 800 or _looks_dead(title, text)):
         raise AIError(
             f"{site}的链接抓不到正文（页面需要登录 / 由 JS 渲染，或页面已失效）。"
