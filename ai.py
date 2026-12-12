@@ -725,19 +725,19 @@ ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图�
 5. level_reason 写判断依据：官方文档 / 官方博客 / 官方仓库 / 第三方博客 / 第三方教程 / 用户指定 等。
 
 只输出一个 JSON 对象（不要 markdown 代码块、不要任何解释），结构固定：
-{"items":[{"domain":"领域名","title":"知识点标题","summary":"一句话概括","level":"初级|中级|高级|顶级","level_reason":"判断依据","points":["知识点"],"tags":["关键词"]}]}
+{"items":[{"domain":"领域名","title":"知识点标题","summary":"摘要 / 描述","level":"初级|中级|高级|顶级","level_reason":"判断依据"}]}
 
 其他规则：
 1. domain 优先从「现有领域」里选；确实没有合适领域时才新起一个 2~8 个字的领域名。
 2. **一条资源只整理成 1 条 item**：一个链接、一个文件、一段音频 / 视频、一张截图、一段文字，都只输出 1 条，
-   不要把它里面讲到的知识点拆成多条 item；这些知识点放进这条 item 的 points 里即可。
-   只有用户明确说「拆开整理」时才拆成多条。
-3. title ≤ 15 字，summary ≤ 40 字，points 最多 8 条；宁缺毋滥，不要编造内容里没有的东西。
+   不要把它里面讲到的内容拆成多条 item。只有用户明确说「拆开整理」时才拆成多条。
+3. title ≤ 15 字；summary 把内容讲清楚（建议 50~120 字，最多 200 字），不要写空话，不要编造。
+   **不要输出「知识点 / key points / 要点列表」字段**，也不要把要点拆成列表，把关键信息写进 summary。
 4. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
 
 
 def organize(media_parts, texts, instruction, categories, sources=None):
-    """把多模态内容整理成 [{domain,title,summary,level,level_reason,points,tags}]。"""
+    """把多模态内容整理成 [{domain,title,summary,level,level_reason}]（不再生成要点列表）。"""
     domain_text = "、".join(categories) if categories else "（还没有领域）"
     text_sections = []
     if texts:
@@ -794,26 +794,10 @@ def organize(media_parts, texts, instruction, categories, sources=None):
         if not isinstance(entry, dict):
             continue
         title = " ".join(str(entry.get("title") or "").split())[:40]
-        summary = " ".join(str(entry.get("summary") or "").split())[:160]
+        summary = " ".join(str(entry.get("summary") or "").split())[:300]
         domain = " ".join(str(entry.get("domain") or "").split())[:40]
         level = " ".join(str(entry.get("level") or "").split())[:10]
-        points = []
-        if isinstance(entry.get("points"), list):
-            for point in entry["points"]:
-                text = " ".join(str(point or "").split())
-                if text and text not in points:
-                    points.append(text)
-                if len(points) >= 8:
-                    break
-        tags = []
-        if isinstance(entry.get("tags"), list):
-            for tag in entry["tags"]:
-                text = " ".join(str(tag or "").split())
-                if text and text not in tags:
-                    tags.append(text)
-                if len(tags) >= 3:
-                    break
-        if not title or not points:
+        if not title:
             continue
         items.append(
             {
@@ -823,8 +807,6 @@ def organize(media_parts, texts, instruction, categories, sources=None):
                 "summary": summary,
                 "level": level,
                 "level_reason": " ".join(str(entry.get("level_reason") or "").split())[:30],
-                "points": points,
-                "tags": tags,
             }
         )
     return items

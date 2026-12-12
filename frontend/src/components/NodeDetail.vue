@@ -15,13 +15,6 @@ const KIND_LABEL = { doc: "文档", audio: "音频", video: "视频", image: "�
 
 const busy = ref(false);
 
-const contentLines = computed(() =>
-  (props.node?.content || "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-);
-
 const images = computed(() => (props.node?.images || []).map(imageUrl));
 
 const files = computed(() =>
@@ -111,14 +104,7 @@ async function remove() {
         所有知识按领域和等级收在这里。把截图、文件、链接、音视频发给右边的 AI，它会自动分级整理。
       </p>
       <p v-else-if="node.summary" class="node-summary">{{ node.summary }}</p>
-      <p v-if="node.content || node.children.length" class="node-meta">
-        更新于 {{ node.updated_at }}
-        <template v-if="contentLines.length"> · {{ contentLines.length }} 个知识点</template>
-      </p>
-
-      <ul v-if="contentLines.length" class="points">
-        <li v-for="(line, index) in contentLines" :key="index">{{ line }}</li>
-      </ul>
+      <p v-if="node.updated_at" class="node-meta">更新于 {{ node.updated_at }}</p>
 
       <div v-if="node.children.length" class="levels">
         <section v-for="group in levelGroups" :key="group.level" class="level-group">
@@ -273,15 +259,6 @@ async function remove() {
   margin: 0 0 14px;
   color: var(--muted);
   font-size: 12px;
-}
-
-.points {
-  margin: 0 0 16px;
-  padding-left: 18px;
-}
-
-.points li {
-  margin: 5px 0;
 }
 
 .levels {

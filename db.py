@@ -349,8 +349,7 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
         category = get_node(conn, category_id)
 
     title = clean_name(info.get("title"))
-    points = [str(point).strip() for point in (info.get("points") or []) if str(point).strip()]
-    summary = " ".join(str(info.get("summary") or "").split())[:160]
+    summary = " ".join(str(info.get("summary") or "").split())[:300]
     level = normalize_level(force_level or info.get("level"))
 
     images = [item["path"] for item in (attachments or []) if item.get("kind") == "image"]
@@ -366,14 +365,14 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
     ]
 
     node = find_child(conn, category["id"], title)
-    added = len(points)
     if node is None:
+        # 新节点只保留 标题 / 摘要 / 等级 / 来源附件；不再写入要点列表（content 留空）
         node_id = create_node(
             conn,
             category["id"],
             title,
             summary=summary,
-            content="\n".join(points),
+            content="",
             images=images,
             files=files,
             links=link_items,
@@ -382,13 +381,13 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
         )
         action = "created"
     else:
-        merged, added = merge_points(node["content"], points)
-        fields = {"content": merged}
+        fields = {}
         if not node["summary"] and summary:
             fields["summary"] = summary
         if force_level or not node["level"]:
             fields["level"] = level
-        update_node(conn, node["id"], **fields)
+        if fields:
+            update_node(conn, node["id"], **fields)
         append_media(conn, node["id"], attachments)
         append_links(conn, node["id"], link_items)
         node_id = node["id"]
@@ -403,8 +402,6 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
         "category": category["name"],
         "title": title,
         "level": level,
-        "points": points,
-        "added": added,
         "action": action,
     }
 

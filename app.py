@@ -296,48 +296,30 @@ def organize_mode(message, uploads):
                 )
                 for item in items
             ]
-            point_counts = {}
-            for result in results:
-                node = db.get_node(conn, result["node_id"])
-                point_counts[result["node_id"]] = len(
-                    [line for line in node["content"].splitlines() if line.strip()]
-                )
     except Exception:
         logger.exception("store crashed")
         return fail("入库时出错了，请稍后重试。", 500)
 
     domains = []
     level_counts = {}
-    created = 0
     merged = 0
     for result in results:
         if result["category"] not in domains:
             domains.append(result["category"])
         level_counts[result["level"]] = level_counts.get(result["level"], 0) + 1
-        if result["action"] == "created":
-            created += 1
-        else:
+        if result["action"] != "created":
             merged += 1
 
     if len(results) == 1:
         result = results[0]
-        count = point_counts.get(result["node_id"], len(result["points"]))
         reason = (items[0].get("level_reason") or "").strip()
         level_text = f"{result['level']}·{reason}" if reason else result["level"]
         if result["action"] == "created":
-            reply = (
-                f"已整理进「{result['category']}」→「{result['title']}」"
-                f"（{level_text}），共 {count} 个知识点。"
-            )
-        elif result["added"]:
-            reply = (
-                f"「{result['category']}」下已有「{result['title']}」（{level_text}），"
-                f"补充了 {result['added']} 个新知识点（现在共 {count} 个）。"
-            )
+            reply = f"已整理进「{result['category']}」→「{result['title']}」（{level_text}）。"
         else:
             reply = (
                 f"「{result['category']}」下已有「{result['title']}」（{level_text}），"
-                "这份内容之前都收录过了，没有重复入库。"
+                "已更新摘要 / 来源，没有重复入库。"
             )
         if links_meta:
             reply += " 原链接已附在这条知识点上。"
