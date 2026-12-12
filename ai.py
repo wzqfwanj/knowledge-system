@@ -793,6 +793,36 @@ def fetch_url_text(url):
 
 # ---------- 整理 ----------
 
+SUMMARY_SEPARATORS = ("、", "，", ",", "；", ";", "|", "／", "/", "\n", "\t")
+
+
+def _clean_terms_summary(value, max_chars=120):
+    """把模型给的 summary 规范化成「术语清单」：统一分隔符、按整项裁剪到 ≤max_chars。"""
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    normalized = text
+    for separator in SUMMARY_SEPARATORS:
+        normalized = normalized.replace(separator, "、")
+    parts = []
+    for part in normalized.split("、"):
+        cleaned = part.strip(" ：:。.；;，,")
+        if cleaned:
+            parts.append(cleaned)
+    if not parts:
+        return text[:max_chars]
+    picked = []
+    total = 0
+    for part in parts:
+        addition = len(part) + (1 if picked else 0)
+        if total + addition > max_chars:
+            break
+        picked.append(part)
+        total += addition
+    if not picked:
+        return text[:max_chars]
+    return "、".join(picked)
+
 
 ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图片、文件、音频、视频或文字发给你，你要把其中的知识整理进他的「知识体系」。
 
@@ -824,8 +854,11 @@ ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图�
 1. domain 优先从「现有领域」里选；确实没有合适领域时才新起一个 2~8 个字的领域名。
 2. **一条资源只整理成 1 条 item**：一个链接、一个文件、一段音频 / 视频、一张截图、一段文字，都只输出 1 条，
    不要把它里面讲到的内容拆成多条 item。只有用户明确说「拆开整理」时才拆成多条。
-3. title ≤ 15 字；summary 把内容讲清楚（建议 50~120 字，最多 200 字），不要写空话，不要编造。
-   **不要输出「知识点 / key points / 要点列表」字段**，也不要把要点拆成列表，把关键信息写进 summary。
+3. title ≤ 15 字；summary **只输出文中提及的专业术语清单**：
+   - 用「、」分隔，6~12 个术语（英文术语也算），总长 ≤120 字；
+   - 只列术语 / 缩写 / 指标名（如 TTFT、TPOT、动态批处理），不要写完整句子、概括、评价、解释或英文长句；
+   - 保留原文写法，英文缩写保留；原文没有专业术语时，写 2~6 个核心名词。
+   **不要输出「知识点 / key points / 要点列表」字段**，也不要把要点拆成列表。
 4. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
 
 
@@ -887,7 +920,7 @@ def organize(media_parts, texts, instruction, categories, sources=None):
         if not isinstance(entry, dict):
             continue
         title = " ".join(str(entry.get("title") or "").split())[:40]
-        summary = " ".join(str(entry.get("summary") or "").split())[:300]
+        summary = _clean_terms_summary(entry.get("summary"))
         domain = " ".join(str(entry.get("domain") or "").split())[:40]
         level = " ".join(str(entry.get("level") or "").split())[:10]
         if not title:
