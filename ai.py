@@ -580,13 +580,41 @@ def _pw_render(url, wait_ms, timeout):
     return text, title, ""
 
 
+# URL 规范化：已知需要尾斜杠的站点（不带斜杠会先 301，补上少一次跳转）
+KNOWN_SLASH_HOSTS = {"www.nvidia.cn", "nvidia.cn"}
+
+
+def _normalize_url(url):
+    """去首尾空白；已知站点补尾斜杠；保留大小写与已有 %xx 编码。"""
+    value = (url or "").strip()
+    if not value:
+        return value
+    parts = urllib.parse.urlsplit(value)
+    path = parts.path or "/"
+    host = (parts.hostname or "").lower()
+    if (host in KNOWN_SLASH_HOSTS and not path.endswith("/") and not parts.query
+            and "." not in path.rsplit("/", 1)[-1]):
+        path += "/"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _display_url(url):
+    """错误信息 / 日志里展示的 URL：去掉 query（避免 token 泄露）并限长。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        clean = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
+    except ValueError:
+        clean = str(url or "")
+    return clean[:200]
+
+
 def fetch_url_text(url):
     """抓网页正文（不执行 JS，只取静态 HTML 文本；优先 <article>/<main>）。
 
-    URL 里可能夹着中文等非 ASCII 字符：浏览器会自动编码，urllib 不会，所以这里先
-    percent-encode 再请求（已编码的 %xx 保持原样，不会被二次编码）。
+    - URL 先规范化（去空白、已知站点补尾斜杠），再做 percent-encode（中文等非 ASCII 字符）；
+    - urllib 默认跟随 301/302 等 3xx 跳转，这里记录最终 URL；失败时错误信息/日志会带上实际 URL 与状态码。
     """
-    raw_url = (url or "").strip()
+    raw_url = _normalize_url(url)
     host = (urllib.parse.urlparse(raw_url).hostname or "").lower()
     site = _site_hint(host)
     safe_url = urllib.parse.quote(raw_url, safe=":/?&=%#[]@!$'()*+,;")
@@ -600,27 +628,46 @@ def fetch_url_text(url):
     headers = dict(BROWSER_HEADERS)
     headers["Referer"] = f"{parts.scheme}://{parts.netloc}/"
     request = urllib.request.Request(safe_url, headers=headers)
+    final_url = safe_url
+    status = 200
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
+            final_url = response.geturl() or safe_url
+            status = getattr(response, "status", 200)
+            if final_url != safe_url:
+                logger.info(
+                    "url redirect from=%s to=%s",
+                    _display_url(safe_url),
+                    _display_url(final_url),
+                )
             raw = response.read(800000)
             charset = response.headers.get_content_charset() or "utf-8"
     except urllib.error.HTTPError as error:
-        logger.warning("url fetch failed host=%s http=%s", host, error.code)
+        request_url = getattr(error, "url", "") or safe_url
+        display = _display_url(request_url)
+        logger.warning("url fetch failed url=%s http=%s", display, error.code)
         hint = f"（{site}的页面需要登录）" if site else ""
         if error.code == 412:
             raise AIError(
-                "站点拒绝了抓取（HTTP 412，反爬 / 需要验证）。把页面截图拖进来，或复制正文发我。"
+                f"站点拒绝了抓取（HTTP 412，反爬 / 需要验证）：{display}。"
+                "把页面截图拖进来，或复制正文发我。"
             ) from error
         if error.code in (401, 403):
             raise AIError(
-                f"站点拒绝访问（HTTP {error.code}，可能需要登录）{hint}。把页面截图拖进来，或复制正文发我。"
+                f"站点拒绝访问（HTTP {error.code}，可能需要登录）：{display}{hint}。"
+                "把页面截图拖进来，或复制正文发我。"
             ) from error
         if error.code == 404:
-            raise AIError("页面不存在（HTTP 404），检查一下链接。") from error
-        raise AIError(f"链接抓取失败（HTTP {error.code}）{hint}。请检查链接或稍后再试。") from error
+            raise AIError(f"页面不存在（HTTP 404）：{display}，检查一下链接。") from error
+        raise AIError(
+            f"链接抓取失败（HTTP {error.code}）：{display}{hint}。请检查链接或稍后再试。"
+        ) from error
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeError) as error:
-        logger.warning("url fetch failed host=%s err=%s: %s", host, type(error).__name__, str(error)[:120])
-        raise AIError("链接抓取失败，请检查链接或稍后再试。") from error
+        display = _display_url(safe_url)
+        logger.warning(
+            "url fetch failed url=%s err=%s: %s", display, type(error).__name__, str(error)[:120]
+        )
+        raise AIError(f"链接抓取失败：{display}。请检查链接或稍后再试。") from error
 
     try:
         try:
@@ -689,12 +736,21 @@ def fetch_url_text(url):
                 )
 
     if site and (len(text) < 800 or _looks_dead(title, text)):
+        display = _display_url(final_url)
+        logger.warning(
+            "url content rejected url=%s http=%s len=%d site=%s", display, status, len(text), site
+        )
         raise AIError(
-            f"{site}的链接抓不到正文（页面需要登录 / 由 JS 渲染，或页面已失效）。"
+            f"{site}的链接抓不到正文（页面需要登录 / 由 JS 渲染，或页面已失效）：{display}。"
             "把页面截图拖进来最稳，或者复制正文文字发给我。"
         )
     if _looks_dead(title, text) or len(text) < 30:
-        raise AIError("链接里没读到正文（可能需要登录、页面不存在，或由 JS 渲染）。把页面截图拖进来，或复制正文发我。")
+        display = _display_url(final_url)
+        logger.warning("url content too short url=%s http=%s len=%d", display, status, len(text))
+        raise AIError(
+            f"链接里没读到正文（HTTP {status}，可能需要登录、页面不存在，或由 JS 渲染）：{display}。"
+            "把页面截图拖进来，或复制正文发我。"
+        )
     return title, text
 
 
