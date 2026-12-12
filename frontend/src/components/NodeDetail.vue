@@ -104,7 +104,6 @@ async function remove() {
         所有知识按领域和等级收在这里。把截图、文件、链接、音视频发给右边的 AI，它会自动分级整理。
       </p>
       <p v-else-if="node.summary" class="node-summary">{{ node.summary }}</p>
-      <p v-if="node.updated_at" class="node-meta">更新于 {{ node.updated_at }}</p>
 
       <div v-if="node.children.length" class="levels">
         <section v-for="group in levelGroups" :key="group.level" class="level-group">
@@ -253,12 +252,6 @@ async function remove() {
   margin: 0 0 6px;
   color: var(--muted);
   font-size: 13px;
-}
-
-.node-meta {
-  margin: 0 0 14px;
-  color: var(--muted);
-  font-size: 12px;
 }
 
 .levels {
