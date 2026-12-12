@@ -107,10 +107,7 @@ async function remove() {
 
       <div v-if="node.children.length" class="levels">
         <section v-for="group in levelGroups" :key="group.level" class="level-group">
-          <h3 class="level-title">
-            <span>{{ group.level }}</span>
-            <span class="level-count">{{ group.items.length }}</span>
-          </h3>
+          <h3 class="level-title">{{ group.level }}</h3>
           <div v-if="group.items.length" class="level-items">
             <button
               v-for="child in group.items"
@@ -268,19 +265,11 @@ async function remove() {
 }
 
 .level-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   margin: 0;
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.08em;
-}
-
-.level-count {
-  color: var(--muted);
-  font-weight: 400;
 }
 
 .level-items {
