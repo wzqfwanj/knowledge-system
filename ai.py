@@ -795,9 +795,26 @@ def fetch_url_text(url):
 
 SUMMARY_SEPARATORS = ("、", "，", ",", "；", ";", "|", "／", "/", "\n", "\t")
 
+TERM_NOISE_PATTERNS = (
+    re.compile(r"^#!"),
+    re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]*$"),  # usr/bin 这类路径
+    re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(\)$"),  # print() 这类函数
+    re.compile(r"文件扩展名|文件后缀"),
+)
+TERM_NOISE_WORDS = {"usr", "bin", "env", "tmp", "var", "etc", "lib", "opt", "home"}
+
+
+def _is_noise_term(term):
+    value = (term or "").strip()
+    if not value:
+        return True
+    if value.lower() in TERM_NOISE_WORDS:
+        return True
+    return any(pattern.search(value) for pattern in TERM_NOISE_PATTERNS)
+
 
 def _clean_terms_summary(value, max_chars=120):
-    """把模型给的 summary 规范化成「术语清单」：统一分隔符、按整项裁剪到 ≤max_chars。"""
+    """把模型给的 terms 规范化成术语清单：统一分隔符、过滤代码/路径噪音、按整项裁剪到 ≤max_chars。"""
     text = " ".join(str(value or "").split())
     if not text:
         return ""
@@ -807,7 +824,7 @@ def _clean_terms_summary(value, max_chars=120):
     parts = []
     for part in normalized.split("、"):
         cleaned = part.strip(" ：:。.；;，,")
-        if cleaned:
+        if cleaned and not _is_noise_term(cleaned):
             parts.append(cleaned)
     if not parts:
         return text[:max_chars]
@@ -822,6 +839,19 @@ def _clean_terms_summary(value, max_chars=120):
     if not picked:
         return text[:max_chars]
     return "、".join(picked)
+
+
+def _trim_summary(value, max_chars=120):
+    """把简短总结规范到 ≤max_chars；超长时优先切在句末/逗号处，不硬截断。"""
+    text = " ".join(str(value or "").split())
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    for mark in ("。", "！", "？", "；", "，", ".", "!", "?", ";"):
+        index = cut.rfind(mark)
+        if index >= 40:
+            return cut[: index + 1]
+    return cut
 
 
 ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图片、文件、音频、视频或文字发给你，你要把其中的知识整理进他的「知识体系」。
@@ -848,22 +878,22 @@ ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图�
 5. level_reason 写判断依据：官方文档 / 官方博客 / 官方仓库 / 第三方博客 / 第三方教程 / 用户指定 等。
 
 只输出一个 JSON 对象（不要 markdown 代码块、不要任何解释），结构固定：
-{"items":[{"domain":"领域名","title":"知识点标题","summary":"摘要 / 描述","level":"初级|中级|高级|顶级","level_reason":"判断依据"}]}
+{"items":[{"domain":"领域名","title":"知识点标题","summary":"1~2 句简短总结（≤120 字）","terms":["专业术语"],"level":"初级|中级|高级|顶级","level_reason":"判断依据"}]}
 
 其他规则：
 1. domain 优先从「现有领域」里选；确实没有合适领域时才新起一个 2~8 个字的领域名。
 2. **一条资源只整理成 1 条 item**：一个链接、一个文件、一段音频 / 视频、一张截图、一段文字，都只输出 1 条，
    不要把它里面讲到的内容拆成多条 item。只有用户明确说「拆开整理」时才拆成多条。
-3. title ≤ 15 字；summary **只输出文中提及的专业术语清单**：
-   - 用「、」分隔，6~12 个术语（英文术语也算），总长 ≤120 字；
-   - 只列术语 / 缩写 / 指标名（如 TTFT、TPOT、动态批处理），不要写完整句子、概括、评价、解释或英文长句；
-   - 保留原文写法，英文缩写保留；原文没有专业术语时，写 2~6 个核心名词。
+3. title ≤ 15 字；summary 是「简短总结」：用 1~2 句中文概括这篇内容讲了什么，≤120 字，不要罗列术语、不要写评价。
+4. terms 是「专业术语清单」：只列文中提及的专业术语 / 缩写 / 指标名（如 TTFT、TPOT、动态批处理、分块预填充），
+   用「、」分隔，6~12 个，总长 ≤120 字；保留原文写法，英文缩写保留；
+   不要列代码片段 / 命令 / 目录 / 函数名（如 usr/bin、print()、#!）/ 文件后缀；原文没有术语时写 2~6 个核心名词。
    **不要输出「知识点 / key points / 要点列表」字段**，也不要把要点拆成列表。
-4. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
+5. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
 
 
 def organize(media_parts, texts, instruction, categories, sources=None):
-    """把多模态内容整理成 [{domain,title,summary,level,level_reason}]（不再生成要点列表）。"""
+    """把多模态内容整理成 [{domain,title,summary,terms,level,level_reason}]（不再生成要点列表）。"""
     domain_text = "、".join(categories) if categories else "（还没有领域）"
     text_sections = []
     if texts:
@@ -920,7 +950,11 @@ def organize(media_parts, texts, instruction, categories, sources=None):
         if not isinstance(entry, dict):
             continue
         title = " ".join(str(entry.get("title") or "").split())[:40]
-        summary = _clean_terms_summary(entry.get("summary"))
+        summary = _trim_summary(entry.get("summary"))
+        raw_terms = entry.get("terms")
+        if isinstance(raw_terms, list):
+            raw_terms = "、".join(str(term) for term in raw_terms if str(term).strip())
+        terms = _clean_terms_summary(raw_terms)
         domain = " ".join(str(entry.get("domain") or "").split())[:40]
         level = " ".join(str(entry.get("level") or "").split())[:10]
         if not title:
@@ -931,6 +965,7 @@ def organize(media_parts, texts, instruction, categories, sources=None):
                 "category": domain,
                 "title": title,
                 "summary": summary,
+                "terms": terms,
                 "level": level,
                 "level_reason": " ".join(str(entry.get("level_reason") or "").split())[:30],
             }

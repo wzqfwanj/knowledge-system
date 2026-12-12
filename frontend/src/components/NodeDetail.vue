@@ -22,6 +22,14 @@ const links = computed(() =>
   (props.node?.links || []).filter((link) => /^https?:\/\//i.test((link && link.url) || ""))
 );
 
+/** 专业术语清单（顿号分隔的字符串），历史节点为空则不显示该区块 */
+const terms = computed(() =>
+  (props.node?.terms || "")
+    .split("、")
+    .map((term) => term.trim())
+    .filter(Boolean)
+);
+
 /** 面包屑从领域开始，不显示根节点「知识体系」 */
 const crumbs = computed(() => (props.node?.path || []).slice(1));
 
@@ -122,6 +130,13 @@ function kindLabel(kind) {
           <span class="attachment-kind">链接</span>
           <span class="attachment-name">{{ link.title || link.url }}</span>
         </a>
+      </div>
+
+      <div v-if="terms.length" class="terms">
+        <p class="term-label">专业术语</p>
+        <div class="term-list">
+          <span v-for="term in terms" :key="term" class="term">{{ term }}</span>
+        </div>
       </div>
 
       <div v-if="files.length" class="attachments">
@@ -305,6 +320,31 @@ function kindLabel(kind) {
   flex-direction: column;
   gap: 6px;
   margin-top: 14px;
+}
+
+.terms {
+  margin-top: 14px;
+}
+
+.term-label {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.term-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.term {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .attachment {

@@ -52,6 +52,7 @@ def init_db():
                 parent_id INTEGER,
                 name TEXT NOT NULL,
                 summary TEXT NOT NULL DEFAULT '',
+                terms TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL DEFAULT '',
                 images TEXT NOT NULL DEFAULT '[]',
                 files TEXT NOT NULL DEFAULT '[]',
@@ -79,6 +80,7 @@ def init_db():
             ("files", "ALTER TABLE nodes ADD COLUMN files TEXT NOT NULL DEFAULT '[]'"),
             ("links", "ALTER TABLE nodes ADD COLUMN links TEXT NOT NULL DEFAULT '[]'"),
             ("deleted_at", "ALTER TABLE nodes ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''"),
+            ("terms", "ALTER TABLE nodes ADD COLUMN terms TEXT NOT NULL DEFAULT ''"),
         ):
             if column in columns:
                 continue
@@ -117,6 +119,7 @@ def row_to_node(row):
         "parent_id": row["parent_id"],
         "name": row["name"],
         "summary": row["summary"],
+        "terms": row["terms"] or "",
         "content": row["content"],
         "images": json.loads(row["images"] or "[]"),
         "files": json.loads(row["files"] or "[]"),
@@ -184,16 +187,17 @@ def find_child(conn, parent_id, name):
     return row_to_node(row) if row else None
 
 
-def create_node(conn, parent_id, name, summary="", content="", images=None,
+def create_node(conn, parent_id, name, summary="", terms="", content="", images=None,
                 files=None, links=None, level="", source="ai"):
     ts = now_text()
     cur = conn.execute(
-        "INSERT INTO nodes(parent_id, name, summary, content, images, files, links, level, source, created_at, updated_at)"
-        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO nodes(parent_id, name, summary, terms, content, images, files, links, level, source, created_at, updated_at)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             parent_id,
             clean_name(name),
             summary.strip(),
+            terms.strip(),
             content.strip(),
             json.dumps(images or [], ensure_ascii=False),
             json.dumps(files or [], ensure_ascii=False),
@@ -479,6 +483,7 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
 
     title = clean_name(info.get("title"))
     summary = " ".join(str(info.get("summary") or "").split())[:300]
+    terms = " ".join(str(info.get("terms") or "").split())[:300]
     level = normalize_level(force_level or info.get("level"))
 
     images = [item["path"] for item in (attachments or []) if item.get("kind") == "image"]
@@ -495,12 +500,13 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
 
     node = find_child(conn, category["id"], title)
     if node is None:
-        # 新节点只保留 标题 / 摘要 / 等级 / 来源附件；不再写入要点列表（content 留空）
+        # 新节点保留 标题 / 摘要 / 专业术语 / 等级 / 来源附件；不再写入要点列表（content 留空）
         node_id = create_node(
             conn,
             category["id"],
             title,
             summary=summary,
+            terms=terms,
             content="",
             images=images,
             files=files,
@@ -511,8 +517,10 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
         action = "created"
     else:
         fields = {}
-        if not node["summary"] and summary:
+        if summary:
             fields["summary"] = summary
+        if terms:
+            fields["terms"] = terms
         if force_level or not node["level"]:
             fields["level"] = level
         if fields:
