@@ -121,7 +121,6 @@ onBeforeUnmount(() => {
     <header class="head">
       <div>
         <h1>知识体系</h1>
-        <p class="sub">收纳我掌握的全部知识 · AI 按 初级 / 中级 / 高级 / 顶级 分级归纳</p>
       </div>
       <p v-if="stats" class="stats">
         {{ stats.categories }} 个领域 · {{ stats.items }} 个知识点
@@ -175,16 +174,10 @@ onBeforeUnmount(() => {
 }
 
 h1 {
-  margin: 0 0 6px;
+  margin: 0;
   font-size: 22px;
   font-weight: 600;
   letter-spacing: 0.2px;
-}
-
-.sub {
-  margin: 0;
-  color: var(--muted);
-  font-size: 13px;
 }
 
 .stats {
