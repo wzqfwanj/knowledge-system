@@ -826,7 +826,7 @@ def _is_english_term(term):
     return True
 
 
-def _clean_terms_summary(value, max_chars=160):
+def _clean_terms_summary(value, max_chars=160, max_terms=12):
     """把模型给的 terms 规范化成「英文术语清单」：统一分隔符、过滤代码/路径/中文词、按整项裁剪。"""
     text = " ".join(str(value or "").split())
     if not text:
@@ -844,6 +844,8 @@ def _clean_terms_summary(value, max_chars=160):
     picked = []
     total = 0
     for part in parts:
+        if len(picked) >= max_terms:
+            break
         addition = len(part) + (1 if picked else 0)
         if total + addition > max_chars:
             break
