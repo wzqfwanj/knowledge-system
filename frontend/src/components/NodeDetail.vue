@@ -117,7 +117,6 @@ async function remove() {
               @click="goTo(child.id)"
             >
               <span class="child-name">{{ child.name }}</span>
-              <span v-if="child.summary" class="child-summary">{{ child.summary }}</span>
             </button>
           </div>
           <p v-else class="level-empty">暂无</p>
@@ -286,10 +285,9 @@ async function remove() {
 
 .child {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
   width: 100%;
-  padding: 8px 10px;
+  padding: 9px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: transparent;
@@ -305,11 +303,6 @@ async function remove() {
 
 .child-name {
   font-size: 13px;
-}
-
-.child-summary {
-  color: var(--muted);
-  font-size: 12px;
 }
 
 .shots {
