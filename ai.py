@@ -8,12 +8,14 @@
 """
 
 import base64
+import datetime
 import ipaddress
 import json
 import logging
 import os
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +30,17 @@ MAX_URL_CHARS = 6000
 MAX_URLS = 2
 
 logger = logging.getLogger("knowledge")
+
+# 通用抓取用的浏览器请求头（很多站点会按 UA / Accept-Language 反爬，412/403）
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+BROWSER_HEADERS = {
+    "User-Agent": BROWSER_UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
+}
 
 
 class AIError(Exception):
@@ -327,6 +340,199 @@ def _looks_dead(title, text):
     return any(marker in blob for marker in DEAD_MARKERS)
 
 
+# ---------- B 站（bilibili）专项 ----------
+
+BILIBILI_HOSTS = ("bilibili.com", "b23.tv")
+BV_PATTERN = re.compile(r"(?:/video/|/)(BV[0-9A-Za-z]{10})")
+BILI_HEADERS = {
+    "User-Agent": BROWSER_UA,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Referer": "https://www.bilibili.com",
+    "Origin": "https://www.bilibili.com",
+}
+_bili_cookie_cache = {"cookie": "", "at": 0.0}
+
+
+def _is_bilibili(host):
+    host = (host or "").lower()
+    return any(host == item or host.endswith("." + item) for item in BILIBILI_HOSTS)
+
+
+def _bili_bvid(url):
+    """从 /video/BVxxxx 或 b23.tv/BVxxxx 里取 BV 号。"""
+    path = urllib.parse.urlparse(url or "").path or ""
+    match = BV_PATTERN.search(path)
+    return match.group(1) if match else ""
+
+
+def _bili_cookie():
+    """B 站接口风控需要 buvid cookie；从官方 finger/spi 接口拿，缓存 6 小时。"""
+    now = time.time()
+    if _bili_cookie_cache["cookie"] and now - _bili_cookie_cache["at"] < 6 * 3600:
+        return _bili_cookie_cache["cookie"]
+    try:
+        request = urllib.request.Request(
+            "https://api.bilibili.com/x/frontend/finger/spi", headers=BILI_HEADERS
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        data = payload.get("data") or {}
+        if data.get("b_3"):
+            cookie = f"buvid3={data['b_3']}; buvid4={data.get('b_4', '')}"
+            _bili_cookie_cache["cookie"] = cookie
+            _bili_cookie_cache["at"] = now
+            return cookie
+    except Exception as error:  # noqa: BLE001
+        logger.warning("bili cookie failed err=%s", type(error).__name__)
+    return ""
+
+
+def _bili_resolve_short(url):
+    """b23.tv 的非 BV 短链：跟随 302 拿最终地址里的 BV 号。"""
+    request = urllib.request.Request(url, headers=BILI_HEADERS)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            final = response.geturl() or ""
+    except urllib.error.HTTPError as error:
+        final = getattr(error, "url", "") or ""
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise AIError("B 站短链打不开，请检查链接或稍后再试。") from error
+    bvid = _bili_bvid(final)
+    if not bvid:
+        raise AIError("B 站短链已失效或没有跳到视频，请发完整视频链接（含 BV 号），或把视频截图拖进来。")
+    return bvid
+
+
+def _bili_duration(seconds):
+    try:
+        total = int(seconds or 0)
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}小时{minutes}分{secs}秒" if hours else f"{minutes}分{secs}秒"
+
+
+def _bili_date(timestamp):
+    try:
+        return datetime.datetime.fromtimestamp(int(timestamp)).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def _bilibili_meta(url):
+    """B 站视频：走官方公开接口拿标题/简介/UP 主/数据；字幕拿不到就降级。"""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    bvid = _bili_bvid(url)
+    if not bvid and host.endswith("b23.tv"):
+        bvid = _bili_resolve_short(url)
+    if not bvid:
+        raise AIError("这条 B 站链接里没有识别出 BV 号，检查一下链接或直接发视频页截图。")
+
+    cookie = _bili_cookie()
+    headers = dict(BILI_HEADERS)
+    if cookie:
+        headers["Cookie"] = cookie
+    api = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid
+    try:
+        with urllib.request.urlopen(urllib.request.Request(api, headers=headers), timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        logger.warning("bili view failed bvid=%s http=%s", bvid, error.code)
+        if error.code == 412:
+            raise AIError("B 站拒绝了抓取（HTTP 412 风控），稍后再试，或把视频截图拖进来。") from error
+        if error.code in (401, 403):
+            raise AIError("B 站需要登录 / 没有权限读取这个视频，建议改发视频截图。") from error
+        if error.code == 404:
+            raise AIError("B 站视频不存在或已删除。") from error
+        raise AIError(f"B 站接口请求失败（HTTP {error.code}），稍后再试。") from error
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+        logger.warning("bili view failed bvid=%s err=%s", bvid, type(error).__name__)
+        raise AIError("连接 B 站失败，请检查网络或稍后再试。") from error
+
+    code = payload.get("code")
+    if code == -404:
+        raise AIError("B 站视频不存在或已删除。")
+    if code == -403:
+        raise AIError("B 站视频没有访问权限（可能仅粉丝 / 地区可见），建议改发视频截图。")
+    if code == -101:
+        raise AIError("B 站需要登录才能读取这个视频信息，建议改发视频截图。")
+    if code == -412:
+        raise AIError("B 站拒绝了抓取（风控），稍后再试，或把视频截图拖进来。")
+    if code != 0:
+        logger.warning("bili view code bvid=%s code=%s", bvid, code)
+        raise AIError(f"B 站接口返回错误（code={code}），稍后再试或发视频截图。")
+
+    info = payload.get("data") or {}
+    title = " ".join(str(info.get("title") or "").split()) or bvid
+    desc = " ".join(str(info.get("desc") or "").split())
+    owner = (info.get("owner") or {}).get("name") or ""
+    tname = info.get("tname") or (info.get("tname_v2") or "")
+    duration = _bili_duration(info.get("duration"))
+    pubdate = _bili_date(info.get("pubdate"))
+    stat = info.get("stat") or {}
+    stat_parts = [
+        f"{label} {stat[key]}"
+        for key, label in (
+            ("view", "播放"), ("like", "点赞"), ("favorite", "收藏"),
+            ("coin", "投币"), ("reply", "评论"), ("danmaku", "弹幕"),
+        )
+        if stat.get(key) is not None
+    ]
+    pages = info.get("pages") or []
+    page_parts = [
+        f"第{page.get('page')}P {page.get('part')}"
+        for page in pages[:5]
+        if page.get("part")
+    ]
+
+    # 字幕（通常需要登录；拿不到就降级为标题 + 简介）
+    subtitle_text = ""
+    subtitles = (info.get("subtitle") or {}).get("list") or []
+    if subtitles:
+        subtitle_url = subtitles[0].get("subtitle_url") or ""
+        if subtitle_url.startswith("//"):
+            subtitle_url = "https:" + subtitle_url
+        if subtitle_url:
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(subtitle_url, headers=BILI_HEADERS), timeout=15
+                ) as response:
+                    subtitle_data = json.loads(response.read().decode("utf-8"))
+                body = subtitle_data.get("body") or []
+                subtitle_text = " ".join(str(item.get("content") or "") for item in body)[:8000]
+            except Exception as error:  # noqa: BLE001
+                logger.warning("bili subtitle failed bvid=%s err=%s", bvid, type(error).__name__)
+
+    lines = [
+        "B 站视频元数据（来自 B 站公开接口）：",
+        f"标题：{title}",
+        f"BV 号：{bvid}",
+    ]
+    if owner:
+        lines.append(f"UP 主：{owner}")
+    if tname:
+        lines.append(f"分区：{tname}")
+    if duration:
+        lines.append(f"时长：{duration}")
+    if pubdate:
+        lines.append(f"发布时间：{pubdate}")
+    if stat_parts:
+        lines.append("数据：" + "，".join(stat_parts))
+    if desc:
+        lines.append(f"简介：{desc}")
+    if page_parts:
+        lines.append("分 P：" + "；".join(page_parts))
+    if subtitle_text:
+        lines.append("字幕文本：" + subtitle_text)
+    else:
+        lines.append("字幕：B 站字幕需要登录，本次未获取；如果视频内容主要在字幕 / 画面里，可以把关键截图拖进来补充。")
+    return title, "\n".join(lines)
+
+
 def fetch_url_text(url):
     """抓网页正文（不执行 JS，只取静态 HTML 文本；优先 <article>/<main>）。
 
@@ -339,13 +545,14 @@ def fetch_url_text(url):
     safe_url = urllib.parse.quote(raw_url, safe=":/?&=%#[]@!$'()*+,;")
     _check_url(safe_url)
 
-    request = urllib.request.Request(
-        safe_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; knowledge-system/1.0)",
-            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
-        },
-    )
+    # B 站走官方公开接口（网页本身 412 反爬，接口带 buvid cookie 可读）
+    if _is_bilibili(host):
+        return _bilibili_meta(safe_url)
+
+    parts = urllib.parse.urlsplit(safe_url)
+    headers = dict(BROWSER_HEADERS)
+    headers["Referer"] = f"{parts.scheme}://{parts.netloc}/"
+    request = urllib.request.Request(safe_url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             raw = response.read(800000)
@@ -353,6 +560,16 @@ def fetch_url_text(url):
     except urllib.error.HTTPError as error:
         logger.warning("url fetch failed host=%s http=%s", host, error.code)
         hint = f"（{site}的页面需要登录）" if site else ""
+        if error.code == 412:
+            raise AIError(
+                "站点拒绝了抓取（HTTP 412，反爬 / 需要验证）。把页面截图拖进来，或复制正文发我。"
+            ) from error
+        if error.code in (401, 403):
+            raise AIError(
+                f"站点拒绝访问（HTTP {error.code}，可能需要登录）{hint}。把页面截图拖进来，或复制正文发我。"
+            ) from error
+        if error.code == 404:
+            raise AIError("页面不存在（HTTP 404），检查一下链接。") from error
         raise AIError(f"链接抓取失败（HTTP {error.code}）{hint}。请检查链接或稍后再试。") from error
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeError) as error:
         logger.warning("url fetch failed host=%s err=%s: %s", host, type(error).__name__, str(error)[:120])
