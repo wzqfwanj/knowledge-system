@@ -813,8 +813,21 @@ def _is_noise_term(term):
     return any(pattern.search(value) for pattern in TERM_NOISE_PATTERNS)
 
 
-def _clean_terms_summary(value, max_chars=120):
-    """把模型给的 terms 规范化成术语清单：统一分隔符、过滤代码/路径噪音、按整项裁剪到 ≤max_chars。"""
+def _is_english_term(term):
+    """术语必须是英文原文：至少含一个英文字母，且不能有中文（不中英混排）。"""
+    value = (term or "").strip()
+    if not any("a" <= ch.lower() <= "z" for ch in value):
+        return False
+    for ch in value:
+        if "\u4e00" <= ch <= "\u9fff":
+            return False
+        if ch in "，。！？；：、（）【】「」『』《》〈〉":
+            return False
+    return True
+
+
+def _clean_terms_summary(value, max_chars=160):
+    """把模型给的 terms 规范化成「英文术语清单」：统一分隔符、过滤代码/路径/中文词、按整项裁剪。"""
     text = " ".join(str(value or "").split())
     if not text:
         return ""
@@ -824,7 +837,7 @@ def _clean_terms_summary(value, max_chars=120):
     parts = []
     for part in normalized.split("、"):
         cleaned = part.strip(" ：:。.；;，,")
-        if cleaned and not _is_noise_term(cleaned):
+        if cleaned and not _is_noise_term(cleaned) and _is_english_term(cleaned):
             parts.append(cleaned)
     if not parts:
         return text[:max_chars]
@@ -885,9 +898,10 @@ ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图�
 2. **一条资源只整理成 1 条 item**：一个链接、一个文件、一段音频 / 视频、一张截图、一段文字，都只输出 1 条，
    不要把它里面讲到的内容拆成多条 item。只有用户明确说「拆开整理」时才拆成多条。
 3. title ≤ 15 字；summary 是「简短总结」：用 1~2 句中文概括这篇内容讲了什么，≤120 字，不要罗列术语、不要写评价。
-4. terms 是「专业术语清单」：只列文中提及的专业术语 / 缩写 / 指标名（如 TTFT、TPOT、动态批处理、分块预填充），
-   用「、」分隔，6~12 个，总长 ≤120 字；保留原文写法，英文缩写保留；
-   不要列代码片段 / 命令 / 目录 / 函数名（如 usr/bin、print()、#!）/ 文件后缀；原文没有术语时写 2~6 个核心名词。
+4. terms 是「英文专业术语清单」：只提取原文中的英文术语 / 缩写 / 指标名（如 TTFT、TPOT、dynamic batching、
+   chunked prefill、multiblock attention），**保留原文大小写与写法，不翻译、不要中英混排**；
+   原文只有中文翻译时，优先取括号里的英文或通用英文缩写，取不到英文的术语不要列；
+   用「、」分隔，6~12 个，总长 ≤160 字符；不要列代码片段 / 命令 / 目录 / 函数名（如 usr/bin、print()、#!）/ 文件后缀。
    **不要输出「知识点 / key points / 要点列表」字段**，也不要把要点拆成列表。
 5. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
 
