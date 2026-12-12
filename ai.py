@@ -29,6 +29,11 @@ MAX_DOC_CHARS = 12000
 MAX_URL_CHARS = 6000
 MAX_URLS = 2
 
+# 知识等级词：用户有时会把「链接+级别」连写（如 .../ai-inference/顶级），必须识别为等级参数
+LEVEL_WORDS = ("初级", "中级", "高级", "顶级")
+# URL 末尾常见的标点（提取时去掉，避免把标点编进地址）
+URL_TRAILING_PUNCT = "，。！？；：、）】」』,.;:!?"
+
 # 静态抓取失败 / 文本过短时，用现成的无头浏览器渲染服务 /pw/ 兜底
 PW_RENDER = (os.environ.get("KNOWLEDGE_PW_RENDER", "1").strip().lower()
              not in ("0", "false", "off", "no"))
@@ -303,8 +308,36 @@ def _is_ip_literal(host):
         return False
 
 
+URL_TOKEN_RE = re.compile(
+    r"https?://[^\s<>\"'）)】」』，。！？；：、（）【】「」『』《》〈〉…—·]+"
+)
+
+
+def _strip_url_level_suffix(url):
+    """去掉 URL 末尾粘连的「级别词 / 标点」，例如 .../ai-inference/顶级 → .../ai-inference/。"""
+    value = url or ""
+    changed = True
+    while changed and value:
+        changed = False
+        for level in LEVEL_WORDS:
+            if value.endswith(level):
+                value = value[: -len(level)]
+                changed = True
+        for ch in URL_TRAILING_PUNCT:
+            if value.endswith(ch):
+                value = value[:-1]
+                changed = True
+    return value
+
+
 def extract_urls(text):
-    return re.findall(r"https?://[^\s<>\"'）)】]+", text or "")
+    """从文本里提取 URL；会先剥离紧贴 URL 末尾的「初级/中级/高级/顶级」及标点。"""
+    urls = []
+    for match in URL_TOKEN_RE.finditer(text or ""):
+        url = _strip_url_level_suffix(match.group(0))
+        if url and url not in urls:
+            urls.append(url)
+    return urls
 
 
 def _html_text(page):
@@ -585,12 +618,16 @@ KNOWN_SLASH_HOSTS = {"www.nvidia.cn", "nvidia.cn"}
 
 
 def _normalize_url(url):
-    """去首尾空白；已知站点补尾斜杠；保留大小写与已有 %xx 编码。"""
+    """去首尾空白；剥离末尾级别词；已知站点补尾斜杠；保留大小写与已有 %xx 编码。"""
     value = (url or "").strip()
     if not value:
         return value
     parts = urllib.parse.urlsplit(value)
     path = parts.path or "/"
+    # 防御：即使调用方直接把 .../ai-inference/顶级 传进来，也不把「顶级」编进路径
+    for level in LEVEL_WORDS:
+        if path.endswith(level):
+            path = path[: -len(level)]
     host = (parts.hostname or "").lower()
     if (host in KNOWN_SLASH_HOSTS and not path.endswith("/") and not parts.query
             and "." not in path.rsplit("/", 1)[-1]):

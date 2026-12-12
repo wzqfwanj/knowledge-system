@@ -275,17 +275,37 @@ def ask_mode(message, history):
 
 
 def level_hint(message):
-    """从用户消息里识别明确指定的等级，如「按高级整理」「这些都是初级」。"""
-    match = re.search(r"(?:按|按照|归到|定为|作为|都是|全部)?\s*(初级|中级|高级|顶级)", message or "")
-    if not match:
-        return "", ""
-    return match.group(1), match.group(0).strip()
+    """识别用户指定的等级，返回 (level, 原始短语)。
+
+    - 与链接紧邻的等级词（连写「URL顶级」/ 空格「URL 顶级」/ 级别在前「顶级 URL」）→ 作为等级；
+    - 没有链接时，只认「按/算/记为/定为/作为/都是/全部/分级为/级别为」这类明确指令；
+    - 纯文字里随便出现的「顶级」不当成等级指定，避免误判。
+    """
+    text = message or ""
+    for match in ai.URL_TOKEN_RE.finditer(text):
+        token = match.group(0)
+        cleaned = ai.extract_urls(token)
+        if not cleaned:
+            continue
+        rest = token[len(cleaned[0]):].strip()
+        before = text[: match.start()].rstrip()
+        after = text[match.end():].lstrip()
+        for level in ai.LEVEL_WORDS:
+            if rest.startswith(level) or before.endswith(level) or after.startswith(level):
+                return level, level
+    marker = re.search(
+        r"(?:按|按照|算|记为|定为|作为|都是|全部|分级为|级别为)\s*(初级|中级|高级|顶级)",
+        text,
+    )
+    if marker:
+        return marker.group(1), marker.group(0).strip()
+    return "", ""
 
 
 def organize_mode(message, uploads):
     urls = ai.extract_urls(message)
     requested_level, requested_phrase = level_hint(message)
-    instruction = " ".join(re.sub(r"https?://[^\s<>\"'）)】]+", " ", message).split()) if urls else message.strip()
+    instruction = " ".join(ai.URL_TOKEN_RE.sub(" ", message).split()) if urls else message.strip()
     media_parts = []
     texts = []
     attachments = []
