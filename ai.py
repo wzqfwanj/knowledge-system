@@ -884,16 +884,8 @@ ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图�
 5. 领域名 2~8 个字，用最通用的叫法（Python、AI、ai infra、量化分析…）。
 6. 同一次整理出的多条 items 尽量属于同一个领域；只有内容确实跨领域时才分别给领域。
 
-【等级判断（按来源权威性，不是按内容难度）】
-1. 官方 / 最权威源头：官方网站、官方文档、官方博客、官方仓库、标准组织、教材或论文原文 → 高级。
-   注意：官方来源固定记「高级」，不要记成「顶级」；「顶级」只在用户明确要求时使用。
-2. 第三方来源：个人博客、教程站、新闻、论坛、二手整理、用户自己的笔记 → 中级。
-3. 用户明确指定等级时（例如「按高级整理」「这条算初级」「算顶级」），一律按用户指定的等级，不要自行改。
-4. 判断不出来源时按第三方处理（中级）。等级只能是：初级、中级、高级、顶级。
-5. level_reason 写判断依据：官方文档 / 官方博客 / 官方仓库 / 第三方博客 / 第三方教程 / 用户指定 等。
-
 只输出一个 JSON 对象（不要 markdown 代码块、不要任何解释），结构固定：
-{"items":[{"domain":"领域名","title":"知识点标题","summary":"1~2 句简短总结（≤120 字）","terms":["专业术语"],"level":"初级|中级|高级|顶级","level_reason":"判断依据"}]}
+{"items":[{"domain":"领域名","title":"知识点标题","summary":"1~2 句简短总结（≤120 字）","terms":["专业术语"]}]}
 
 其他规则：
 1. domain 优先从「现有领域」里选；确实没有合适领域时才新起一个 2~8 个字的领域名。
@@ -905,11 +897,12 @@ ORGANIZE_SYSTEM = """你是个人知识整理助手。用户会把链接、图�
    原文只有中文翻译时，优先取括号里的英文或通用英文缩写，取不到英文的术语不要列；
    用「、」分隔，6~12 个，总长 ≤160 字符；不要列代码片段 / 命令 / 目录 / 函数名（如 usr/bin、print()、#!）/ 文件后缀。
    **不要输出「知识点 / key points / 要点列表」字段**，也不要把要点拆成列表。
-5. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
+5. **不要输出 level / 等级 / level_reason 字段**：等级由用户在对话里确认，不由你判断。
+6. 如果没有可整理的知识（例如闲聊），items 返回 []。"""
 
 
 def organize(media_parts, texts, instruction, categories, sources=None):
-    """把多模态内容整理成 [{domain,title,summary,terms,level,level_reason}]（不再生成要点列表）。"""
+    """把多模态内容整理成 [{domain,title,summary,terms}]（等级由用户确认，模型不判级）。"""
     domain_text = "、".join(categories) if categories else "（还没有领域）"
     text_sections = []
     if texts:
@@ -919,11 +912,11 @@ def organize(media_parts, texts, instruction, categories, sources=None):
     prompt = [
         f"现有领域：{domain_text}",
         "",
-        "来源信息（用于判断权威性和等级）：",
+        "来源信息：",
         source_lines,
         "",
         "用户的要求/说明：",
-        (instruction or "（无，按内容自动判断领域和等级）"),
+        (instruction or "（无，按内容自动判断领域）"),
         "",
         "待整理内容（文字部分）：",
         ("\n\n".join(text_sections) if text_sections else "（无，内容都在附件里）"),
@@ -972,7 +965,6 @@ def organize(media_parts, texts, instruction, categories, sources=None):
             raw_terms = "、".join(str(term) for term in raw_terms if str(term).strip())
         terms = _clean_terms_summary(raw_terms)
         domain = " ".join(str(entry.get("domain") or "").split())[:40]
-        level = " ".join(str(entry.get("level") or "").split())[:10]
         if not title:
             continue
         items.append(
@@ -982,8 +974,6 @@ def organize(media_parts, texts, instruction, categories, sources=None):
                 "title": title,
                 "summary": summary,
                 "terms": terms,
-                "level": level,
-                "level_reason": " ".join(str(entry.get("level_reason") or "").split())[:30],
             }
         )
     return items

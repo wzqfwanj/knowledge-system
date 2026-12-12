@@ -302,6 +302,108 @@ def level_hint(message):
     return "", ""
 
 
+LEVEL_BY_DIGIT = {"1": "初级", "2": "中级", "3": "高级", "4": "顶级"}
+
+
+def level_from_reply(text):
+    """从用户回复里识别等级：数字 1-4 或 初级/中级/高级/顶级。"""
+    value = (text or "").strip()
+    if not value:
+        return ""
+    for level in ai.LEVEL_WORDS:
+        if level in value:
+            return level
+    match = re.match(r"^(?:选|要|第|就)?\s*([1-4])\s*[。.!！]?$", value)
+    if match:
+        return LEVEL_BY_DIGIT[match.group(1)]
+    return ""
+
+
+def level_question():
+    return (
+        "内容已经整理好了，请选择等级：1 初级 / 2 中级 / 3 高级 / 4 顶级"
+        "（回复数字或等级名；回复「取消」放弃，不会入库）。"
+    )
+
+
+def store_reply(results, links_meta):
+    """整理入库后的统一回复（等级由用户指定/确认，不再有模型判级理由）。"""
+    domains = []
+    level_counts = {}
+    merged = 0
+    for result in results:
+        if result["category"] not in domains:
+            domains.append(result["category"])
+        level_counts[result["level"]] = level_counts.get(result["level"], 0) + 1
+        if result["action"] != "created":
+            merged += 1
+
+    if len(results) == 1:
+        result = results[0]
+        if result["action"] == "created":
+            reply = f"已整理进「{result['category']}」→「{result['title']}」（{result['level']}）。"
+        else:
+            reply = (
+                f"「{result['category']}」下已有「{result['title']}」（{result['level']}），"
+                "已更新摘要 / 来源，没有重复入库。"
+            )
+        if links_meta:
+            reply += " 原链接已附在这条知识点上。"
+    else:
+        level_text = "、".join(f"{level} {count} 条" for level, count in level_counts.items())
+        reply = f"已按分级整理 {len(results)} 条（{level_text}），归入「{'、'.join(domains)}」。"
+        if merged:
+            reply += f"其中 {merged} 条合并到了已有知识点。"
+
+    changes = [
+        {"label": f"{result['level']} · {result['title']}", "href": f"#/n/{result['node_id']}"}
+        for result in results[:6]
+    ]
+    return jsonify({"reply": reply, "changes": changes})
+
+
+def pending_organize_dialog(session_id, message):
+    """整理完成但用户还没指定等级时：等用户选等级再入库；支持取消。"""
+    with open_db() as conn:
+        pending = db.get_pending_organize(conn, session_id)
+    if not pending:
+        return None
+    text = (message or "").strip()
+    if text and (CANCEL_RE.match(text) or "取消" in text):
+        with open_db() as conn:
+            db.clear_pending_organize(conn, session_id)
+        return jsonify({"reply": "已取消，这次内容没有入库。", "changes": []})
+
+    level = level_from_reply(text)
+    if not level:
+        # 用户改发新的整理请求（带链接/「整理」）→ 放弃旧的暂存，走新流程
+        if text and (ai.extract_urls(text) or "整理" in text):
+            with open_db() as conn:
+                db.clear_pending_organize(conn, session_id)
+            return None
+        return jsonify({"reply": level_question(), "changes": []})
+
+    payload = pending["payload"] or {}
+    items = payload.get("items") or []
+    attachments = payload.get("attachments") or []
+    links_meta = payload.get("links") or []
+    if not items:
+        with open_db() as conn:
+            db.clear_pending_organize(conn, session_id)
+        return jsonify({"reply": "暂存内容丢了，请重新发一次要整理的内容。", "changes": []})
+    try:
+        with open_db() as conn:
+            results = [
+                db.store_knowledge(conn, item, attachments, links=links_meta, force_level=level)
+                for item in items
+            ]
+            db.clear_pending_organize(conn, session_id)
+    except Exception:
+        logger.exception("pending store crashed")
+        return fail("入库时出错了，请稍后重试。", 500)
+    return store_reply(results, links_meta)
+
+
 def organize_mode(message, uploads):
     urls = ai.extract_urls(message)
     requested_level, requested_phrase = level_hint(message)
@@ -352,12 +454,6 @@ def organize_mode(message, uploads):
         sources = [f"文件：{item['name']}（{item['kind']}）" for item in attachments]
         sources += [f"链接：{url}" for url in urls[: ai.MAX_URLS]]
         items = ai.organize(media_parts, texts, instruction, categories, sources)
-        # 等级兜底：没有用户明确指定时，只按来源权威性落成「高级（官方）/中级（第三方）」，
-        # 避免模型自由发挥出「顶级 / 初级」。
-        if not requested_level:
-            for item in items:
-                level = str(item.get("level") or "")
-                item["level"] = "高级" if level in ("高级", "顶级") else "中级"
     except ai.AIError as error:
         logger.warning("organize failed: %s", error)
         return fail(str(error), 400 if "暂不支持" in str(error) or "太大" in str(error) else 502)
@@ -373,6 +469,22 @@ def organize_mode(message, uploads):
             }
         )
 
+    if not requested_level:
+        session_id = chat_session_id()
+        with open_db() as conn:
+            db.save_pending_organize(
+                conn,
+                session_id,
+                {"items": items, "attachments": attachments, "links": links_meta},
+            )
+        preview = "、".join(f"「{item['domain']}」→「{item['title']}」" for item in items[:3])
+        return jsonify(
+            {
+                "reply": f"已整理出 {len(items)} 条：{preview}。\n{level_question()}",
+                "changes": [],
+            }
+        )
+
     try:
         with open_db() as conn:
             results = [
@@ -384,41 +496,7 @@ def organize_mode(message, uploads):
     except Exception:
         logger.exception("store crashed")
         return fail("入库时出错了，请稍后重试。", 500)
-
-    domains = []
-    level_counts = {}
-    merged = 0
-    for result in results:
-        if result["category"] not in domains:
-            domains.append(result["category"])
-        level_counts[result["level"]] = level_counts.get(result["level"], 0) + 1
-        if result["action"] != "created":
-            merged += 1
-
-    if len(results) == 1:
-        result = results[0]
-        reason = (items[0].get("level_reason") or "").strip()
-        level_text = f"{result['level']}·{reason}" if reason else result["level"]
-        if result["action"] == "created":
-            reply = f"已整理进「{result['category']}」→「{result['title']}」（{level_text}）。"
-        else:
-            reply = (
-                f"「{result['category']}」下已有「{result['title']}」（{level_text}），"
-                "已更新摘要 / 来源，没有重复入库。"
-            )
-        if links_meta:
-            reply += " 原链接已附在这条知识点上。"
-    else:
-        level_text = "、".join(f"{level} {count} 条" for level, count in level_counts.items())
-        reply = f"已按分级整理 {len(results)} 条（{level_text}），归入「{'、'.join(domains)}」。"
-        if merged:
-            reply += f"其中 {merged} 条合并到了已有知识点。"
-
-    changes = [
-        {"label": f"{result['level']} · {result['title']}", "href": f"#/n/{result['node_id']}"}
-        for result in results[:6]
-    ]
-    return jsonify({"reply": reply, "changes": changes})
+    return store_reply(results, links_meta)
 
 
 # ---------- AI 删除确认流程 ----------
@@ -591,7 +669,14 @@ def api_ai_chat():
     if legacy is not None and legacy.filename:
         uploads.append(legacy)
 
-    if not uploads:
+    if uploads:
+        # 新的带附件整理请求优先，丢弃旧的「待选等级」暂存
+        with open_db() as conn:
+            db.clear_pending_organize(conn, chat_session_id())
+    else:
+        pending = pending_organize_dialog(chat_session_id(), message)
+        if pending is not None:
+            return pending
         dialog = delete_dialog(chat_session_id(), message)
         if dialog is not None:
             return dialog

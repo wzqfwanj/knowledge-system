@@ -71,6 +71,11 @@ def init_db():
                 payload TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pending_organize (
+                session_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
             """
         )
         # 老库补列（server/local 已有数据时也能平滑升级；gunicorn 多 worker 并发时忽略重复列）
@@ -466,6 +471,30 @@ def get_pending(conn, session_id):
 
 def clear_pending(conn, session_id):
     conn.execute("DELETE FROM pending_deletions WHERE session_id = ?", (session_id,))
+
+
+# ---------- 整理流程「等待用户选等级」的暂存状态 ----------
+
+
+def save_pending_organize(conn, session_id, payload):
+    conn.execute("DELETE FROM pending_organize WHERE session_id = ?", (session_id,))
+    conn.execute(
+        "INSERT INTO pending_organize(session_id, payload, created_at) VALUES(?, ?, ?)",
+        (session_id, json.dumps(payload, ensure_ascii=False), now_text()),
+    )
+
+
+def get_pending_organize(conn, session_id):
+    row = conn.execute(
+        "SELECT * FROM pending_organize WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return {"payload": json.loads(row["payload"] or "{}"), "created_at": row["created_at"]}
+
+
+def clear_pending_organize(conn, session_id):
+    conn.execute("DELETE FROM pending_organize WHERE session_id = ?", (session_id,))
 
 
 def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
