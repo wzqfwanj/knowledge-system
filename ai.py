@@ -10,6 +10,7 @@
 import base64
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -25,6 +26,8 @@ TIMEOUT = int(os.environ.get("BAILIAN_TIMEOUT", "180"))
 MAX_DOC_CHARS = 12000
 MAX_URL_CHARS = 6000
 MAX_URLS = 2
+
+logger = logging.getLogger("knowledge")
 
 
 class AIError(Exception):
@@ -97,12 +100,21 @@ def chat(messages, model, max_tokens=1200, temperature=0.2):
             detail = error.read().decode("utf-8")
         except Exception:
             pass
+        logger.warning(
+            "model call failed model=%s http=%s detail=%s",
+            model,
+            error.code,
+            (detail or "").replace("\n", " ")[:160],
+        )
         raise AIError(friendly_http_error(error.code, detail)) from error
     except urllib.error.URLError as error:
+        logger.warning("model connection failed model=%s err=%s", model, str(error.reason)[:120])
         raise AIError(f"连不上模型服务：{error.reason}") from error
     except TimeoutError as error:
+        logger.warning("model timeout model=%s", model)
         raise AIError("模型响应超时，请稍后重试。") from error
     except json.JSONDecodeError as error:
+        logger.warning("model bad json model=%s", model)
         raise AIError("模型返回格式异常。") from error
 
     try:
@@ -234,17 +246,20 @@ class _HTMLText(HTMLParser):
         return "\n".join(line for line in lines if line)
 
 
-def _safe_public_url(url):
+def _check_url(url):
+    """校验链接：格式、DNS、是否公网地址；失败时抛友好的 AIError（而不是笼统 500）。"""
     try:
         parsed = urllib.parse.urlparse(url)
-    except ValueError:
-        return False
+    except ValueError as error:
+        raise AIError("链接格式不对（只支持公网 http/https 地址），检查一下再发。") from error
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False
+        raise AIError("链接格式不对（只支持公网 http/https 地址），检查一下再发。")
+    host = parsed.hostname.lower()
     try:
-        infos = socket.getaddrinfo(parsed.hostname, None)
-    except OSError:
-        return False
+        infos = socket.getaddrinfo(host, None)
+    except OSError as error:
+        logger.warning("url resolve failed host=%s err=%s", host, type(error).__name__)
+        raise AIError("链接抓取失败，请检查链接或稍后再试。") from error
     for info in infos:
         try:
             address = ipaddress.ip_address(info[4][0])
@@ -252,8 +267,20 @@ def _safe_public_url(url):
             continue
         if (address.is_private or address.is_loopback or address.is_link_local
                 or address.is_reserved or address.is_multicast):
-            return False
-    return True
+            logger.warning("url resolved non-public host=%s ip=%s", host, address)
+            # 本机 / 内网地址直接拒绝；公网域名被解析到内网（如被劫持）按抓取失败处理
+            if (host == "localhost" or host.endswith(".local")
+                    or _is_ip_literal(host)):
+                raise AIError("这个链接不能抓（只支持公网 http/https 地址）。")
+            raise AIError("链接抓取失败，请检查链接或稍后再试。")
+
+
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def extract_urls(text):
@@ -301,13 +328,19 @@ def _looks_dead(title, text):
 
 
 def fetch_url_text(url):
-    """抓网页正文（不执行 JS，只取静态 HTML 文本；优先 <article>/<main>）。"""
-    if not _safe_public_url(url):
-        raise AIError("这个链接不能抓（只支持公网 http/https 地址）。")
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    """抓网页正文（不执行 JS，只取静态 HTML 文本；优先 <article>/<main>）。
+
+    URL 里可能夹着中文等非 ASCII 字符：浏览器会自动编码，urllib 不会，所以这里先
+    percent-encode 再请求（已编码的 %xx 保持原样，不会被二次编码）。
+    """
+    raw_url = (url or "").strip()
+    host = (urllib.parse.urlparse(raw_url).hostname or "").lower()
     site = _site_hint(host)
+    safe_url = urllib.parse.quote(raw_url, safe=":/?&=%#[]@!$'()*+,;")
+    _check_url(safe_url)
+
     request = urllib.request.Request(
-        url,
+        safe_url,
         headers={
             "User-Agent": "Mozilla/5.0 (compatible; knowledge-system/1.0)",
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
@@ -318,26 +351,32 @@ def fetch_url_text(url):
             raw = response.read(800000)
             charset = response.headers.get_content_charset() or "utf-8"
     except urllib.error.HTTPError as error:
+        logger.warning("url fetch failed host=%s http=%s", host, error.code)
         hint = f"（{site}的页面需要登录）" if site else ""
-        raise AIError(f"打开链接失败（HTTP {error.code}）{hint}。") from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise AIError(f"打开链接失败：{error}") from error
+        raise AIError(f"链接抓取失败（HTTP {error.code}）{hint}。请检查链接或稍后再试。") from error
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeError) as error:
+        logger.warning("url fetch failed host=%s err=%s: %s", host, type(error).__name__, str(error)[:120])
+        raise AIError("链接抓取失败，请检查链接或稍后再试。") from error
 
     try:
-        page = raw.decode(charset, errors="ignore")
-    except LookupError:
-        page = raw.decode("utf-8", errors="ignore")
+        try:
+            page = raw.decode(charset, errors="ignore")
+        except LookupError:
+            page = raw.decode("utf-8", errors="ignore")
 
-    title, text = _html_text(page)
-    # 网页导航/广告占太多文字时，优先取正文容器
-    for pattern in (r"<article\b[^>]*>.*?</article>", r"<main\b[^>]*>.*?</main>"):
-        match = re.search(pattern, page, re.S | re.I)
-        if not match:
-            continue
-        _, candidate = _html_text(match.group(0))
-        if len(candidate) >= 200:
-            text = candidate
-            break
+        title, text = _html_text(page)
+        # 网页导航/广告占太多文字时，优先取正文容器
+        for pattern in (r"<article\b[^>]*>.*?</article>", r"<main\b[^>]*>.*?</main>"):
+            match = re.search(pattern, page, re.S | re.I)
+            if not match:
+                continue
+            _, candidate = _html_text(match.group(0))
+            if len(candidate) >= 200:
+                text = candidate
+                break
+    except Exception as error:  # noqa: BLE001
+        logger.warning("url parse failed host=%s err=%s", host, type(error).__name__)
+        raise AIError("链接抓取失败，请检查链接或稍后再试。") from error
 
     text = text[:MAX_URL_CHARS]
     if site and (len(text) < 800 or _looks_dead(title, text)):

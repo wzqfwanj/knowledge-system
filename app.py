@@ -13,9 +13,9 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
-import traceback
 from contextlib import contextmanager
 
 from flask import Flask, jsonify, request, send_from_directory
@@ -25,6 +25,8 @@ import db
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(BASE_DIR, "dist")
+
+logger = logging.getLogger("knowledge")
 
 ai.load_env()
 db.init_db()
@@ -194,9 +196,10 @@ def ask_mode(message, history):
             context = db.knowledge_text(conn)
         reply = ai.answer_question(message, history, context)
     except ai.AIError as error:
+        logger.warning("ask failed: %s", error)
         return fail(str(error), 502)
     except Exception:
-        traceback.print_exc()
+        logger.exception("ask crashed")
         return fail("回答时出错了，请稍后重试。", 500)
     return jsonify({"reply": reply, "changes": []})
 
@@ -266,9 +269,10 @@ def organize_mode(message, uploads):
                 level = str(item.get("level") or "")
                 item["level"] = "高级" if level in ("高级", "顶级") else "中级"
     except ai.AIError as error:
+        logger.warning("organize failed: %s", error)
         return fail(str(error), 400 if "暂不支持" in str(error) or "太大" in str(error) else 502)
     except Exception:
-        traceback.print_exc()
+        logger.exception("organize crashed")
         return fail("整理时出错了，请稍后重试。", 500)
 
     if not items:
@@ -294,7 +298,7 @@ def organize_mode(message, uploads):
                     [line for line in node["content"].splitlines() if line.strip()]
                 )
     except Exception:
-        traceback.print_exc()
+        logger.exception("store crashed")
         return fail("入库时出错了，请稍后重试。", 500)
 
     domains = []
