@@ -365,47 +365,65 @@ def store_reply(results, links_meta):
 # ---------- 同视频去重（B 站同 BV / YouTube 同视频） ----------
 
 
+def _canonical_identity_url(identity):
+    """视频类身份 → 规范链接；小红书/普通链接返回空（保留原链接）。"""
+    if not identity:
+        return ""
+    kind, value = identity
+    if kind == "bilibili":
+        return "https://www.bilibili.com/video/" + value
+    if kind == "youtube":
+        return "https://www.youtube.com/watch?v=" + value
+    return ""
+
+
 def _build_merged_links(node, identities, links_meta, title):
     """合并后的链接：同视频旧链接规范成 canonical，保留其它链接，再补短链与规范链接。"""
-    canonical = ""
-    if identities:
-        kind, video_id = identities[0]
-        if kind == "bilibili":
-            canonical = "https://www.bilibili.com/video/" + video_id
-        else:
-            canonical = "https://www.youtube.com/watch?v=" + video_id
     result = []
     seen = set()
+    seen_ids = set()
     for link in node.get("links") or []:
         url = str((link or {}).get("url") or "").strip()
         if not url:
             continue
-        identity = ai.video_identity(url)
+        identity = ai.link_identity(url)
         if identity in identities:
-            clean = ai.canonical_video_url(url) or canonical
+            clean = _canonical_identity_url(identity) or url
             if clean and clean not in seen:
                 result.append({"url": clean, "title": (link or {}).get("title") or title})
                 seen.add(clean)
+                seen_ids.add(identity)
         elif url not in seen:
             result.append({"url": url, "title": (link or {}).get("title") or ""})
             seen.add(url)
     for link in links_meta or []:
         url = str((link or {}).get("url") or "").strip()
-        if url and url not in seen:
+        if not url:
+            continue
+        identity = ai.link_identity(url)
+        canonical = _canonical_identity_url(identity)
+        if identity in identities and identity in seen_ids and not canonical:
+            continue  # 同小红书 / 普通链接已存在，避免重复
+        if url not in seen:
             result.append({"url": url, "title": (link or {}).get("title") or title})
             seen.add(url)
-    if canonical and canonical not in seen:
-        result.append({"url": canonical, "title": title})
+            if identity:
+                seen_ids.add(identity)
+    for identity in identities:
+        canonical = _canonical_identity_url(identity)
+        if canonical and canonical not in seen:
+            result.append({"url": canonical, "title": title})
+            seen.add(canonical)
     return result
 
 
 def _prepare_video_merge(conn, items, links_meta, urls):
-    """整理出 1 条且链接是视频时：同 BV / 同视频已有节点 → 改写成合并目标（不改 title/domain/层级）。"""
+    """整理出 1 条时：同 BV / 同视频 / 同小红书笔记 / 同 URL 已有节点 → 改写成合并目标（不改 title/domain/层级）。"""
     if len(items) != 1 or not urls:
         return items, None
     identities = []
     for url in urls:
-        identity = ai.video_identity(url)
+        identity = ai.link_identity(url)
         if identity and identity not in identities:
             identities.append(identity)
     if not identities:
@@ -423,7 +441,7 @@ def _prepare_video_merge(conn, items, links_meta, urls):
         if db.children(conn, node["id"]):
             continue
         for link in node["links"]:
-            identity = ai.video_identity((link or {}).get("url") or "")
+            identity = ai.link_identity((link or {}).get("url") or "")
             if identity in identities:
                 target = node
                 break
@@ -439,7 +457,7 @@ def _prepare_video_merge(conn, items, links_meta, urls):
     item["domain"] = domain
     merged_links = _build_merged_links(target, identities, links_meta, target["name"])
     logger.info(
-        "video dedupe hit node=%s identities=%s title=%s", target["id"], identities, target["name"]
+        "link dedupe hit node=%s identities=%s title=%s", target["id"], identities, target["name"]
     )
     return [item], {"node_id": target["id"], "links": merged_links}
 
@@ -508,6 +526,7 @@ def organize_mode(message, uploads):
     instruction = " ".join(ai.URL_TOKEN_RE.sub(" ", message).split()) if urls else message.strip()
     media_parts = []
     texts = []
+    transcripts = []
     attachments = []
     links_meta = []
 
@@ -539,6 +558,9 @@ def organize_mode(message, uploads):
             title, text = ai.fetch_url_text(url)
             links_meta.append({"url": url, "title": title})
             texts.append((f"链接 {url}" + (f"（{title}）" if title else ""), text))
+            transcript = ai.extract_transcript(text)
+            if transcript:
+                transcripts.append(transcript)
 
         if not media_parts and not texts:
             if not message:
@@ -552,6 +574,10 @@ def organize_mode(message, uploads):
         sources = [f"文件：{item['name']}（{item['kind']}）" for item in attachments]
         sources += [f"链接：{url}" for url in urls[: ai.MAX_URLS]]
         items = ai.organize(media_parts, texts, instruction, categories, sources)
+        if transcripts:
+            combined = "\n\n".join(transcripts)[:8000]
+            for item in items:
+                item["transcript"] = combined
     except ai.AIError as error:
         logger.warning("organize failed: %s", error)
         return fail(str(error), 400 if "暂不支持" in str(error) or "太大" in str(error) else 502)

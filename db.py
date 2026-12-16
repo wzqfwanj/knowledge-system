@@ -53,6 +53,7 @@ def init_db():
                 name TEXT NOT NULL,
                 summary TEXT NOT NULL DEFAULT '',
                 terms TEXT NOT NULL DEFAULT '',
+                transcript TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL DEFAULT '',
                 images TEXT NOT NULL DEFAULT '[]',
                 files TEXT NOT NULL DEFAULT '[]',
@@ -86,6 +87,7 @@ def init_db():
             ("links", "ALTER TABLE nodes ADD COLUMN links TEXT NOT NULL DEFAULT '[]'"),
             ("deleted_at", "ALTER TABLE nodes ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''"),
             ("terms", "ALTER TABLE nodes ADD COLUMN terms TEXT NOT NULL DEFAULT ''"),
+            ("transcript", "ALTER TABLE nodes ADD COLUMN transcript TEXT NOT NULL DEFAULT ''"),
         ):
             if column in columns:
                 continue
@@ -125,6 +127,7 @@ def row_to_node(row):
         "name": row["name"],
         "summary": row["summary"],
         "terms": row["terms"] or "",
+        "transcript": row["transcript"] or "",
         "content": row["content"],
         "images": json.loads(row["images"] or "[]"),
         "files": json.loads(row["files"] or "[]"),
@@ -192,17 +195,18 @@ def find_child(conn, parent_id, name):
     return row_to_node(row) if row else None
 
 
-def create_node(conn, parent_id, name, summary="", terms="", content="", images=None,
+def create_node(conn, parent_id, name, summary="", terms="", transcript="", content="", images=None,
                 files=None, links=None, level="", source="ai"):
     ts = now_text()
     cur = conn.execute(
-        "INSERT INTO nodes(parent_id, name, summary, terms, content, images, files, links, level, source, created_at, updated_at)"
-        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO nodes(parent_id, name, summary, terms, transcript, content, images, files, links, level, source, created_at, updated_at)"
+        " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             parent_id,
             clean_name(name),
             summary.strip(),
             terms.strip(),
+            transcript.strip(),
             content.strip(),
             json.dumps(images or [], ensure_ascii=False),
             json.dumps(files or [], ensure_ascii=False),
@@ -513,6 +517,7 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
     title = clean_name(info.get("title"))
     summary = " ".join(str(info.get("summary") or "").split())[:300]
     terms = " ".join(str(info.get("terms") or "").split())[:300]
+    transcript = str(info.get("transcript") or "").strip()[:8000]
     level = normalize_level(force_level or info.get("level"))
 
     images = [item["path"] for item in (attachments or []) if item.get("kind") == "image"]
@@ -536,6 +541,7 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
             title,
             summary=summary,
             terms=terms,
+            transcript=transcript,
             content="",
             images=images,
             files=files,
@@ -550,6 +556,8 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
             fields["summary"] = summary
         if terms:
             fields["terms"] = terms
+        if transcript:
+            fields["transcript"] = transcript
         if force_level or not node["level"]:
             fields["level"] = level
         if fields:
@@ -572,8 +580,8 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
     }
 
 
-def knowledge_text(conn, limit=3000):
-    """给文本问答用的知识库概览。"""
+def knowledge_text(conn, limit=6000):
+    """给文本问答用的知识库概览：领域/等级/标题/摘要 + 术语 + 字幕摘录。"""
     root = get_root(conn)
     if root is None:
         return ""
@@ -583,7 +591,15 @@ def knowledge_text(conn, limit=3000):
         for leaf in children(conn, category["id"]):
             level = f"[{leaf['level']}] " if leaf["level"] else ""
             summary = f"：{leaf['summary']}" if leaf["summary"] else ""
-            lines.append(f"  - {level}{leaf['name']}{summary}")
+            line = f"  - {level}{leaf['name']}{summary}"
+            terms = leaf["terms"] if "terms" in leaf.keys() else ""
+            transcript = leaf["transcript"] if "transcript" in leaf.keys() else ""
+            if terms:
+                line += f"｜术语：{terms}"
+            if transcript:
+                excerpt = " ".join(str(transcript).split())[:1200]
+                line += f"\n    字幕/转写摘录：{excerpt}"
+            lines.append(line)
             if len("\n".join(lines)) > limit:
                 break
         if len("\n".join(lines)) > limit:

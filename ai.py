@@ -654,7 +654,19 @@ def _fetch_xhs(safe_url, host):
         if len(fallback) > len(body):
             body = fallback
             source = "meta"
-    if len(body) < 30:
+    # 视频笔记：再取平台字幕/转写原文（/yt/api/transcript 支持小红书链接，传短链或带 xsec_token 的完整链接）
+    transcript = None
+    transcript_elapsed = 0.0
+    if bool(state and state.get("type") == "video") or len(body) < 30:
+        transcript, transcript_elapsed = _fetch_transcript(safe_url, host)
+        if not title and transcript and transcript["title"]:
+            title = transcript["title"]
+        logger.info(
+            "xhs transcript host=%s used=%s elapsed=%.1fs chars=%d",
+            host, bool(transcript), transcript_elapsed,
+            len(transcript["text"]) if transcript else 0,
+        )
+    if len(body) < 30 and not transcript:
         logger.warning(
             "xhs content empty url=%s status=%s body_len=%d state=%s",
             _display_url(final_url), status, len(body), bool(state),
@@ -666,7 +678,8 @@ def _fetch_xhs(safe_url, host):
         raise AIError(XHS_ERROR)
 
     links = []
-    for candidate in re.findall(r"https?://[^\s<>\"'）)】]+", body):
+    link_source = body + ("\n" + transcript["text"] if transcript else "")
+    for candidate in re.findall(r"https?://[^\s<>\"'）)】]+", link_source):
         candidate = candidate.rstrip(".,;，。；")
         if candidate not in links and "xiaohongshu.com" not in candidate:
             links.append(candidate)
@@ -676,13 +689,16 @@ def _fetch_xhs(safe_url, host):
         sections.append(f"标题：{title}")
     if author:
         sections.append(f"作者：{author}")
-    sections.append("正文：\n" + body)
+    if body:
+        sections.append("正文：\n" + body)
+    if transcript:
+        sections.append("字幕 / 转写文本：\n" + transcript["text"])
     if links:
         sections.append("原文链接：\n" + "\n".join(links[:3]))
     text = "\n".join(sections)[:MAX_URL_CHARS]
     logger.info(
-        "xhs fetch ok host=%s source=%s title=%s author=%s body_len=%d final=%s",
-        host, source, title[:30], author[:20], len(body), _display_url(final_url),
+        "xhs fetch ok host=%s source=%s transcript=%s title=%s author=%s body_len=%d final=%s",
+        host, source, bool(transcript), title[:30], author[:20], len(body), _display_url(final_url),
     )
     return title or "小红书笔记", text
 
@@ -1123,6 +1139,84 @@ def canonical_video_url(url):
     if kind == "bilibili":
         return "https://www.bilibili.com/video/" + video_id
     return "https://www.youtube.com/watch?v=" + video_id
+
+
+XHS_NOTE_ID_RE = re.compile(r"/(?:explore|discovery/item|note)/([0-9a-fA-F]{24})")
+_xhs_short_cache = {}
+TRANSCRIPT_MARKER = "字幕 / 转写文本：\n"
+
+
+def _xhs_note_id(url):
+    """小红书笔记 ID：从 /explore/<id> 等路径或短链（xhslink.com）302 Location 里取。"""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    path = urllib.parse.urlparse(raw).path or ""
+    match = XHS_NOTE_ID_RE.search(path)
+    if match:
+        return match.group(1)
+    host = (urllib.parse.urlparse(raw).hostname or "").lower()
+    if not _is_xhs(host):
+        return ""
+    cached = _xhs_short_cache.get(raw)
+    if cached and time.time() - cached[1] < 1800:
+        return cached[0]
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        request = urllib.request.Request(raw, headers=XHS_HEADERS)
+        with opener.open(request, timeout=15) as response:
+            location = response.geturl() or ""
+    except urllib.error.HTTPError as error:
+        if error.code in (301, 302, 303, 307, 308):
+            location = error.headers.get("Location", "") if error.headers else ""
+        else:
+            return ""
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return ""
+    if not location:
+        return ""
+    location = urllib.parse.urljoin(raw, location)
+    match = XHS_NOTE_ID_RE.search(urllib.parse.urlparse(location).path or "")
+    if match:
+        note_id = match.group(1)
+        _xhs_short_cache[raw] = (note_id, time.time())
+        return note_id
+    return ""
+
+
+def link_identity(url):
+    """链接唯一标识：视频优先（B站 BV / YouTube id），小红书笔记用 noteId，其它用规范化 URL。"""
+    video = video_identity(url)
+    if video:
+        return video
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    host = (urllib.parse.urlparse(raw).hostname or "").lower()
+    if _is_xhs(host):
+        note_id = _xhs_note_id(raw)
+        return ("xhs", note_id) if note_id else None
+    parts = urllib.parse.urlparse(raw)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    normalized = urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc.lower(), parts.path.rstrip("/") or "/", parts.query, "")
+    )
+    return ("url", normalized)
+
+
+def extract_transcript(text):
+    """从 fetch_url_text 拼好的文本里取出「字幕 / 转写文本」原文（没有则空串）。"""
+    raw = str(text or "")
+    index = raw.find(TRANSCRIPT_MARKER)
+    if index < 0:
+        return ""
+    body = raw[index + len(TRANSCRIPT_MARKER):]
+    for cut in ("\n原文链接：\n", "\n\n原文链接：\n"):
+        if cut in body:
+            body = body.split(cut, 1)[0]
+            break
+    return body.strip()
 
 
 # ---------- /pw/ 无头浏览器渲染兜底 ----------
