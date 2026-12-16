@@ -30,8 +30,16 @@ MAX_DOC_CHARS = 12000
 MAX_URL_CHARS = 6000
 MAX_URLS = 2
 
-# 视频字幕接口（wkeeli-tools get_transcript）：GET ?url=<视频链接> → {"title","text"}
-TRANSCRIPT_URL = os.environ.get("KNOWLEDGE_TRANSCRIPT_URL", "https://wkeeli.cn/yt/api/transcript")
+# 视频字幕接口（wkeeli-tools get_transcript）：GET ?url=<视频链接>&lang=zh → {"title","text"}
+# 只取原文文本（含润色/标点修复），不调用 /api/summarize 等总结类接口。
+# 地址留空时自动按顺序尝试：本机 127.0.0.1:8002 → SSO 白名单路径 https://wkeeli.cn/yt/api/transcript → dev 上游
+TRANSCRIPT_CANDIDATES = (
+    "http://127.0.0.1:8002/api/transcript",
+    "https://wkeeli.cn/yt/api/transcript",
+    "http://180.76.180.249:8002/api/transcript",
+)
+TRANSCRIPT_URL = os.environ.get("KNOWLEDGE_TRANSCRIPT_URL", "").strip()
+TRANSCRIPT_LANG = os.environ.get("KNOWLEDGE_TRANSCRIPT_LANG", "zh").strip()
 TRANSCRIPT_TIMEOUT = int(os.environ.get("KNOWLEDGE_TRANSCRIPT_TIMEOUT", "60"))
 MAX_VIDEO_CHARS = int(os.environ.get("KNOWLEDGE_VIDEO_CHARS", "10000"))
 VIDEO_HOSTS = ("youtube.com", "youtu.be", "bilibili.com", "b23.tv")
@@ -768,41 +776,80 @@ def _is_video_host(host):
     return any(host == item or host.endswith("." + item) for item in VIDEO_HOSTS)
 
 
+def _transcript_endpoints():
+    """字幕接口候选地址；KNOWLEDGE_TRANSCRIPT_URL 非空时只用它（支持逗号分隔多个）。"""
+    if TRANSCRIPT_URL:
+        return [item.strip() for item in TRANSCRIPT_URL.split(",") if item.strip()]
+    return list(TRANSCRIPT_CANDIDATES)
+
+
 def _fetch_transcript(url, host):
-    """调用平台字幕接口；返回 ({"title","text","elapsed"} 或 None, elapsed)。失败不抛异常。"""
+    """调用平台字幕接口（只取原文 {title,text}，不调用 summarize）；失败不抛异常。
+
+    参数：url=<视频链接>&lang=zh（中文视频；KNOWLEDGE_TRANSCRIPT_LANG 可改，置空则不传）。
+    候选地址按顺序尝试：127.0.0.1:8002 → wkeeli.cn/yt/api/transcript（SSO 白名单）→ dev 上游；
+    仅连接级失败 / 5xx 才换下一个候选，视频本身失败（HTTP 400 等）直接返回 None 走降级。
+    返回 ({"title","text","elapsed"} 或 None, elapsed)。
+    """
     started = time.time()
-    query = urllib.parse.urlencode({"url": url})
-    endpoint = TRANSCRIPT_URL + ("&" if "?" in TRANSCRIPT_URL else "?") + query
-    request = urllib.request.Request(
-        endpoint,
-        headers={"Accept": "application/json", "User-Agent": BROWSER_UA},
-    )
+    deadline = started + TRANSCRIPT_TIMEOUT
+    params = {"url": url}
+    if TRANSCRIPT_LANG:
+        params["lang"] = TRANSCRIPT_LANG
+    query = urllib.parse.urlencode(params)
     reason = ""
     title, text = "", ""
-    try:
-        with urllib.request.urlopen(request, timeout=TRANSCRIPT_TIMEOUT) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-        title = " ".join(str(payload.get("title") or "").split())[:120]
-        text = str(payload.get("text") or "").strip()
-        if not text:
-            reason = "empty_text"
-    except urllib.error.HTTPError as error:
-        detail = ""
+    used_endpoint = ""
+    for base in _transcript_endpoints():
+        remaining = deadline - time.time()
+        if remaining < 3:
+            reason = reason or "timeout_budget"
+            break
+        endpoint = base + ("&" if "?" in base else "?") + query
+        used_endpoint = _display_url(base)
+        request = urllib.request.Request(
+            endpoint,
+            headers={"Accept": "application/json", "User-Agent": BROWSER_UA},
+        )
         try:
-            body = error.read().decode("utf-8", errors="ignore")
-            parsed = json.loads(body or "{}")
-            detail = str(parsed.get("detail") or parsed.get("error") or body)[:160]
-        except Exception:  # noqa: BLE001
+            with urllib.request.urlopen(request, timeout=min(TRANSCRIPT_TIMEOUT, remaining)) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            # 只用 {title, text} 原文；不调用 summarize 等总结接口
+            title = " ".join(str(payload.get("title") or "").split())[:120]
+            text = str(payload.get("text") or "").strip()
+            reason = "" if text else "empty_text"
+            break
+        except urllib.error.HTTPError as error:
             detail = ""
-        reason = f"http={error.code} {detail}".strip()
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as error:
-        reason = f"{type(error).__name__}: {str(error)[:100]}"
+            try:
+                body = error.read().decode("utf-8", errors="ignore")
+                parsed = json.loads(body or "{}")
+                detail = str(parsed.get("detail") or parsed.get("error") or body)[:160]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            reason = f"http={error.code} {detail}".strip()
+            logger.info(
+                "transcript candidate failed endpoint=%s reason=%s", used_endpoint, reason
+            )
+            if error.code >= 500:
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as error:
+            reason = f"{type(error).__name__}: {str(error)[:100]}"
+            logger.info(
+                "transcript candidate failed endpoint=%s reason=%s", used_endpoint, reason
+            )
+            continue
     elapsed = time.time() - started
     if text:
-        logger.info("transcript host=%s used=True elapsed=%.1fs chars=%d", host, elapsed, len(text))
+        logger.info(
+            "transcript host=%s used=True endpoint=%s lang=%s elapsed=%.1fs chars=%d",
+            host, used_endpoint, TRANSCRIPT_LANG or "-", elapsed, len(text),
+        )
         return {"title": title, "text": text, "elapsed": elapsed}, elapsed
     logger.warning(
-        "transcript host=%s used=False elapsed=%.1fs reason=%s", host, elapsed, reason or "unknown"
+        "transcript host=%s used=False lang=%s elapsed=%.1fs reason=%s",
+        host, TRANSCRIPT_LANG or "-", elapsed, reason or "unknown",
     )
     return None, elapsed
 

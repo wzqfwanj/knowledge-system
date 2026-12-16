@@ -23,7 +23,8 @@
   用户明确指定等级（「按初级整理」「这条算顶级」）时一律按用户指定
 - **多格式整理**：图片、PDF、Word(docx)、txt/md、网页链接、音频、视频，一次最多 6 个附件
 - **视频专项（YouTube / B 站）**：识别 `youtube.com`、`youtu.be`、`bilibili.com/video`、`b23.tv`，
-  优先调用平台字幕接口 `/yt/api/transcript` 取字幕 / 转写文本；B 站再叠加官方公开接口的
+  优先调用平台字幕接口 `/yt/api/transcript`（带 `lang=zh`，只取 `{title, text}` **原文**，不调用 summarize 类接口）
+  取字幕 / 转写文本；B 站再叠加官方公开接口的
   标题 / UP 主 / 简介 / 数据（字幕优先、元数据补充）。取不到字幕时 B 站降级「标题 + 简介」，
   其它视频降级页面标题 / 简介，仍失败则给出友好提示
 - **一个资源 = 一条知识点**：一个链接 / 文件 / 音视频 / 截图 / 文本只生成 1 条知识点，不把它内部
@@ -106,7 +107,8 @@ npm run dev
 | `KNOWLEDGE_TEXT_MODEL` | 纯文本整理 / 问答模型，默认 `qwen-plus` |
 | `KNOWLEDGE_PW_RENDER` | 是否用无头浏览器兜底渲染 SPA 页面，默认 `1` 开 |
 | `KNOWLEDGE_PW_URL` | `/pw/` 渲染服务地址，默认 `http://127.0.0.1:18003` |
-| `KNOWLEDGE_TRANSCRIPT_URL` | 视频字幕接口，默认 `https://wkeeli.cn/yt/api/transcript`（GET `?url=<视频链接>`） |
+| `KNOWLEDGE_TRANSCRIPT_URL` | 可选；留空自动按序尝试 `http://127.0.0.1:8002/api/transcript` → `https://wkeeli.cn/yt/api/transcript`（SSO 白名单）→ dev 上游 |
+| `KNOWLEDGE_TRANSCRIPT_LANG` | 字幕接口 `lang` 参数，默认 `zh`（中文视频）；英文视频可设 `en`，置空则不传 |
 | `KNOWLEDGE_TRANSCRIPT_TIMEOUT` | 字幕接口超时（秒），默认 `60`；超时/失败自动降级 |
 
 本地放 `.env`；服务器放 `/opt/knowledge/.env`（systemd `EnvironmentFile` 注入，权限 600）。
@@ -173,7 +175,7 @@ bash deploy/deploy.sh     # 构建前端 → scp 后端/dist/.env → systemctl 
   调用；`.env` 里的 Key 不用改。
 - **链接提示「没读到正文」**：页面需要登录、或被 JS 渲染，抓不到静态正文。小红书 / 抖音 / 微博 /
   知乎这类站点基本都抓不到（会直接提示换成截图）；把页面截图拖进来最稳，或复制正文文字发给我。
-- **视频链接**：优先走平台字幕接口（YouTube 字幕 / B 站字幕或语音转写）；B 站同时叠加官方公开接口元数据。
+- **视频链接**：优先走平台字幕接口（YouTube 字幕 / B 站字幕或语音转写，只取原文 `{title,text}`，不调用 summarize）；B 站同时叠加官方公开接口元数据。
   B 站长视频的语音转写较慢（可能 40~90s），超过 `KNOWLEDGE_TRANSCRIPT_TIMEOUT` 会降级为「标题 + 简介」；
   YouTube 字幕偶尔会触发人机校验（yt-dlp 需要 cookies），此时会降级页面标题/简介或提示改发截图；字幕文本参与整理时会截断到 `KNOWLEDGE_VIDEO_CHARS`（默认 10000 字符）。
   字幕需要登录，未取到时结果里会注明，可把关键截图或字幕文字发我补充。
