@@ -46,7 +46,7 @@
 | --- | --- | --- | --- |
 | 图片 | png / jpg / gif / webp / bmp | 10MB | 视觉模型直接看图整理 |
 | 文档 | pdf / docx / txt / md | 20MB | 本地抽取文字后整理（扫描版 PDF 无文字层不支持） |
-| 链接 | http / https | — | 服务端先抓静态 HTML，正文太短 / 空壳（SPA）时用 `/pw/` 无头浏览器渲染兜底；小红书走移动端 SSR 专路径；视频链接优先走字幕接口 `/yt/api/transcript`；需登录的页面仍抓不到 |
+| 链接 | http / https | — | 服务端先抓静态 HTML，正文太短 / 空壳（SPA）时用 `/pw/` 无头浏览器渲染兜底；小红书走移动端 SSR 专路径（视频笔记再从页面状态 JSON 取标题/文案）；视频链接优先走字幕接口 `/yt/api/transcript`；需登录的页面仍抓不到 |
 | 音频 | mp3 / wav / m4a / ogg / aac / flac | 30MB | 多模态模型听音频后整理 |
 | 视频 | mp4 / mov / webm / mkv | 30MB | 多模态模型看视频后整理 |
 

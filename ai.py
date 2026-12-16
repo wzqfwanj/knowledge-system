@@ -411,6 +411,9 @@ XHS_HEADERS = {
     "Referer": "https://www.xiaohongshu.com/",
 }
 XHS_ERROR = "小红书正文需要移动端访问，可截图或复制正文粘贴给我。"
+XHS_LOGIN_ERROR = "这条小红书笔记需要登录 / 在 APP 中查看，可以截图或复制正文粘贴给我。"
+XHS_EMPTY_ERROR = "这条小红书笔记没有文字正文（可能是纯视频 / 图片），可以截图或简单描述发我。"
+XHS_NOT_FOUND_ERROR = "这条小红书笔记不存在或已删除，检查一下链接。"
 XHS_VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
     "param", "source", "track", "wbr",
@@ -502,8 +505,96 @@ def _meta_content(page, keys):
     return ""
 
 
+def _extract_json_object(page, marker):
+    """从页面里提取 marker 后的第一个 JSON 对象（括号配对，跳过字符串内容）。"""
+    idx = page.find(marker)
+    if idx < 0:
+        return ""
+    start = page.find("{", idx)
+    if start < 0:
+        return ""
+    depth = 0
+    in_string = False
+    escaped = False
+    for pos in range(start, len(page)):
+        ch = page[pos]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return page[start:pos + 1]
+    return ""
+
+
+def _find_xhs_note(data):
+    """在状态对象里找笔记本体（含 noteId/title/desc/user/type 的 dict，排除评论）。"""
+    stack = [data]
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, dict):
+            if ("noteId" in obj and "user" in obj and "type" in obj
+                    and ("desc" in obj or "title" in obj)):
+                return obj
+            for value in obj.values():
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(obj, list):
+            stack.extend(item for item in obj if isinstance(item, (dict, list)))
+    return None
+
+
+def _extract_xhs_state(page):
+    """兜底：从 __SETUP_SERVER_STATE__ / __INITIAL_STATE__ 取笔记 title/desc/作者/标签。
+
+    视频笔记的 SSR 可见 HTML 往往没有正文（播放器页只有「发弹幕 / App 内打开」等），
+    但服务端状态 JSON 里仍有完整 title / desc / 作者；这里做解析兜底。
+    """
+    for marker, allow_js in (
+        ("window.__SETUP_SERVER_STATE__=", False),
+        ("window.__INITIAL_STATE__=", True),
+    ):
+        raw = _extract_json_object(page, marker)
+        if not raw:
+            continue
+        candidates = [raw]
+        if allow_js:
+            # __INITIAL_STATE__ 是 JS 对象字面量，可能含 undefined
+            candidates.append(re.sub(r"\bundefined\b", "null", raw))
+        for candidate in candidates:
+            try:
+                data = json.loads(candidate)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            note = _find_xhs_note(data)
+            if not note:
+                continue
+            user = note.get("user") or {}
+            tags = [str(item).strip() for item in (note.get("tagList") or []) if str(item).strip()]
+            return {
+                "title": " ".join(str(note.get("title") or "").split()),
+                "desc": str(note.get("desc") or "").strip(),
+                "author": " ".join(str(user.get("nickName") or user.get("nickname") or "").split()),
+                "tags": tags,
+                "type": str(note.get("type") or ""),
+            }
+    return None
+
+
 def _fetch_xhs(safe_url, host):
-    """小红书笔记：移动端 UA + 跟随 302 + SSR HTML 提取标题/作者/正文；失败统一提示。"""
+    """小红书笔记：移动端 UA + 跟随 302 + SSR HTML 提取标题/作者/正文；
+    视频笔记 SSR 无正文时用页面状态 JSON 兜底；失败按登录 / 空正文 / 404 给准确提示。
+    """
     request = urllib.request.Request(safe_url, headers=XHS_HEADERS)
     try:
         with urllib.request.urlopen(request, timeout=25) as response:
@@ -523,9 +614,12 @@ def _fetch_xhs(safe_url, host):
         raise AIError(XHS_ERROR) from error
 
     final_path = (urllib.parse.urlparse(final_url).path or "").lower()
-    if "/login" in final_path:
+    if "/login" in final_path or "captcha" in final_path:
         logger.warning("xhs redirected to login url=%s", _display_url(final_url))
-        raise AIError(XHS_ERROR)
+        raise AIError(XHS_LOGIN_ERROR)
+    if final_path.startswith("/404") or "/404/" in final_path:
+        logger.warning("xhs not found url=%s", _display_url(final_url))
+        raise AIError(XHS_NOT_FOUND_ERROR)
 
     try:
         page = raw.decode(charset, errors="ignore")
@@ -541,14 +635,33 @@ def _fetch_xhs(safe_url, host):
         match = re.search(r'class="[^"]*author-avatar[^"]*".*?<img[^>]+alt="([^"]+)"', page, re.S)
         if match:
             author = " ".join(unescape(match.group(1)).split())
+    source = "ssr"
+    state = _extract_xhs_state(page)
+    if state:
+        if not title and state["title"]:
+            title = state["title"]
+        if not author and state["author"]:
+            author = state["author"]
+        state_body = _clean_xhs_lines([state["desc"]]) if state["desc"] else ""
+        if state_body and len(state_body) > len(body):
+            body = state_body
+            source = "state"
+            if state["tags"]:
+                body += "\n标签：" + "、".join(state["tags"])
     if len(body) < 30:
         fallback = _meta_content(page, ("og:description", "description"))
         if len(fallback) > len(body):
             body = fallback
+            source = "meta"
     if len(body) < 30:
         logger.warning(
-            "xhs content empty url=%s status=%s body_len=%d", _display_url(final_url), status, len(body)
+            "xhs content empty url=%s status=%s body_len=%d state=%s",
+            _display_url(final_url), status, len(body), bool(state),
         )
+        if any(marker in page for marker in ("请登录", "扫码登录", "安全验证", "验证码", "captcha")):
+            raise AIError(XHS_LOGIN_ERROR)
+        if state is not None or "noteData" in page:
+            raise AIError(XHS_EMPTY_ERROR)
         raise AIError(XHS_ERROR)
 
     links = []
@@ -567,8 +680,8 @@ def _fetch_xhs(safe_url, host):
         sections.append("原文链接：\n" + "\n".join(links[:3]))
     text = "\n".join(sections)[:MAX_URL_CHARS]
     logger.info(
-        "xhs fetch ok host=%s title=%s author=%s body_len=%d final=%s",
-        host, title[:30], author[:20], len(body), _display_url(final_url),
+        "xhs fetch ok host=%s source=%s title=%s author=%s body_len=%d final=%s",
+        host, source, title[:30], author[:20], len(body), _display_url(final_url),
     )
     return title or "小红书笔记", text
 
