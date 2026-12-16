@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html import unescape
 from html.parser import HTMLParser
 
 DEFAULT_BASE_URL = (
@@ -380,6 +381,184 @@ def _looks_dead(title, text):
     return any(marker in blob for marker in DEAD_MARKERS)
 
 
+# ---------- 小红书（xiaohongshu）专项 ----------
+# 桌面 Chrome UA 会被 302 到 /login；移动端 UA（iPhone Safari）+ 保留 xsec_token 并跟随 302 到
+# /discovery/item/ 后，SSR HTML 里就有标题/作者/正文，无需 /pw（/pw 受风控 300012 只能拿标题）。
+
+XHS_HOSTS = ("xiaohongshu.com", "xhslink.com")
+XHS_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+)
+XHS_HEADERS = {
+    "User-Agent": XHS_MOBILE_UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
+    "Referer": "https://www.xiaohongshu.com/",
+}
+XHS_ERROR = "小红书正文需要移动端访问，可截图或复制正文粘贴给我。"
+XHS_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+}
+
+
+def _is_xhs(host):
+    host = (host or "").lower()
+    return any(host == item or host.endswith("." + item) for item in XHS_HOSTS)
+
+
+class _XHSNoteParser(HTMLParser):
+    """从 SSR 可见 HTML 提取标题 / 作者 / 正文（不依赖 og 与 __INITIAL_STATE__）。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.title_parts = []
+        self.author_parts = []
+        self.body_parts = []
+        self.capture = ""
+        self.capture_depth = 0
+        self.in_body = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "br":
+            if self.in_body:
+                self.body_parts.append("\n")
+            return
+        if tag in XHS_VOID_TAGS:
+            return
+        attr = dict(attrs)
+        classes = (attr.get("class") or "").split()
+        self.stack.append(tag)
+        if not self.capture:
+            if tag == "div" and "title" in classes and "reds-text" in classes:
+                self.capture = "title"
+                self.capture_depth = len(self.stack)
+            elif tag == "div" and "author-username" in classes:
+                self.capture = "author"
+                self.capture_depth = len(self.stack)
+            elif tag == "span" and "note-desc-text-opt" in classes:
+                self.capture = "body"
+                self.capture_depth = len(self.stack)
+                self.in_body = True
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br" and self.in_body:
+            self.body_parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in XHS_VOID_TAGS:
+            return
+        while self.stack:
+            top = self.stack.pop()
+            if top == tag:
+                break
+        if self.capture and len(self.stack) < self.capture_depth:
+            self.capture = ""
+        if self.in_body and len(self.stack) < self.capture_depth:
+            self.in_body = False
+
+    def handle_data(self, data):
+        if self.capture == "title":
+            self.title_parts.append(data)
+        elif self.capture == "author":
+            self.author_parts.append(data)
+        elif self.capture == "body":
+            self.body_parts.append(data)
+
+
+def _clean_xhs_lines(parts, single_line=False):
+    raw = "".join(parts or [])
+    if single_line:
+        return " ".join(raw.split())
+    lines = [" ".join(line.split()) for line in raw.split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
+def _meta_content(page, keys):
+    for key in keys:
+        pattern = r'<meta[^>]+(?:property|name)="%s"[^>]+content="([^"]*)"' % re.escape(key)
+        match = re.search(pattern, page, re.I)
+        if not match:
+            pattern = r'<meta[^>]+content="([^"]*)"[^>]+(?:property|name)="%s"' % re.escape(key)
+            match = re.search(pattern, page, re.I)
+        if match and match.group(1).strip():
+            return unescape(match.group(1)).strip()
+    return ""
+
+
+def _fetch_xhs(safe_url, host):
+    """小红书笔记：移动端 UA + 跟随 302 + SSR HTML 提取标题/作者/正文；失败统一提示。"""
+    request = urllib.request.Request(safe_url, headers=XHS_HEADERS)
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            final_url = response.geturl() or safe_url
+            status = getattr(response, "status", 200)
+            raw = response.read(2000000)
+            charset = response.headers.get_content_charset() or "utf-8"
+    except urllib.error.HTTPError as error:
+        request_url = getattr(error, "url", "") or safe_url
+        logger.warning("xhs fetch failed url=%s http=%s", _display_url(request_url), error.code)
+        raise AIError(XHS_ERROR) from error
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, UnicodeError) as error:
+        logger.warning(
+            "xhs fetch failed url=%s err=%s: %s",
+            _display_url(safe_url), type(error).__name__, str(error)[:120],
+        )
+        raise AIError(XHS_ERROR) from error
+
+    final_path = (urllib.parse.urlparse(final_url).path or "").lower()
+    if "/login" in final_path:
+        logger.warning("xhs redirected to login url=%s", _display_url(final_url))
+        raise AIError(XHS_ERROR)
+
+    try:
+        page = raw.decode(charset, errors="ignore")
+    except LookupError:
+        page = raw.decode("utf-8", errors="ignore")
+
+    parser = _XHSNoteParser()
+    parser.feed(page)
+    title = _clean_xhs_lines(parser.title_parts, single_line=True)
+    author = _clean_xhs_lines(parser.author_parts, single_line=True)
+    body = _clean_xhs_lines(parser.body_parts)
+    if not author:
+        match = re.search(r'class="[^"]*author-avatar[^"]*".*?<img[^>]+alt="([^"]+)"', page, re.S)
+        if match:
+            author = " ".join(unescape(match.group(1)).split())
+    if len(body) < 30:
+        fallback = _meta_content(page, ("og:description", "description"))
+        if len(fallback) > len(body):
+            body = fallback
+    if len(body) < 30:
+        logger.warning(
+            "xhs content empty url=%s status=%s body_len=%d", _display_url(final_url), status, len(body)
+        )
+        raise AIError(XHS_ERROR)
+
+    links = []
+    for candidate in re.findall(r"https?://[^\s<>\"'）)】]+", body):
+        candidate = candidate.rstrip(".,;，。；")
+        if candidate not in links and "xiaohongshu.com" not in candidate:
+            links.append(candidate)
+
+    sections = []
+    if title:
+        sections.append(f"标题：{title}")
+    if author:
+        sections.append(f"作者：{author}")
+    sections.append("正文：\n" + body)
+    if links:
+        sections.append("原文链接：\n" + "\n".join(links[:3]))
+    text = "\n".join(sections)[:MAX_URL_CHARS]
+    logger.info(
+        "xhs fetch ok host=%s title=%s author=%s body_len=%d final=%s",
+        host, title[:30], author[:20], len(body), _display_url(final_url),
+    )
+    return title or "小红书笔记", text
+
+
 # ---------- B 站（bilibili）专项 ----------
 
 BILIBILI_HOSTS = ("bilibili.com", "b23.tv")
@@ -656,6 +835,10 @@ def fetch_url_text(url):
     site = _site_hint(host)
     safe_url = urllib.parse.quote(raw_url, safe=":/?&=%#[]@!$'()*+,;")
     _check_url(safe_url)
+
+    # 小红书：移动端 UA + SSR HTML 专路径（桌面 UA 会 302 到 /login；/pw 受风控只给标题）
+    if _is_xhs(host):
+        return _fetch_xhs(safe_url, host)
 
     # B 站走官方公开接口（网页本身 412 反爬，接口带 buvid cookie 可读）
     if _is_bilibili(host):
