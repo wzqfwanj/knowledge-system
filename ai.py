@@ -592,6 +592,49 @@ def _extract_xhs_state(page):
     return None
 
 
+def _xhs_native_subtitle(page, lang="zh-CN"):
+    """小红书视频笔记自带字幕轨（mediaV2.video.subtitles）：下载并清洗指定语言 SRT（如 zh-CN 中文翻译）。"""
+    try:
+        raw = (
+            _extract_json_object(page, "window.__SETUP_SERVER_STATE__=")
+            or _extract_json_object(page, "window.__INITIAL_STATE__=")
+        )
+        if not raw:
+            return ""
+        try:
+            data = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            data = json.loads(re.sub(r"\bundefined\b", "null", raw))
+        note = _find_xhs_note(data)
+        video = (note or {}).get("video") or {}
+        media = video.get("mediaV2") or video.get("media") or {}
+        if isinstance(media, str):
+            media = json.loads(media)
+        subtitles = (((media or {}).get("video") or {}).get("subtitles") or {})
+        items = subtitles.get(lang) or []
+        url = (items[0] or {}).get("url") if items and isinstance(items[0], dict) else ""
+        if not url:
+            return ""
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": XHS_MOBILE_UA, "Referer": "https://www.xiaohongshu.com/"},
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            body = response.read(400000).decode("utf-8", errors="ignore")
+        lines = []
+        for line in body.splitlines():
+            line = line.strip()
+            if not line or line.isdigit() or "-->" in line:
+                continue
+            cleaned = re.sub(r"<[^>]+>", "", line).strip()
+            if cleaned:
+                lines.append(cleaned)
+        return "\n".join(lines)[:4000]
+    except Exception as error:  # noqa: BLE001
+        logger.warning("xhs native subtitle failed lang=%s err=%s", lang, type(error).__name__)
+        return ""
+
+
 def _fetch_xhs(safe_url, host):
     """小红书笔记：移动端 UA + 跟随 302 + SSR HTML 提取标题/作者/正文；
     视频笔记 SSR 无正文时用页面状态 JSON 兜底；失败按登录 / 空正文 / 404 给准确提示。
@@ -666,7 +709,13 @@ def _fetch_xhs(safe_url, host):
             host, bool(transcript), transcript_elapsed,
             len(transcript["text"]) if transcript else 0,
         )
-    if len(body) < 30 and not transcript:
+    # 原生字幕轨：小红书视频自带 zh-CN 翻译字幕（如 "社区/博客" 等中文关键词），补充进字幕原文
+    zh_subtitle = ""
+    if state and state.get("type") == "video":
+        zh_subtitle = _xhs_native_subtitle(page, "zh-CN")
+        if zh_subtitle:
+            logger.info("xhs native subtitle host=%s lang=zh-CN chars=%d", host, len(zh_subtitle))
+    if len(body) < 30 and not transcript and not zh_subtitle:
         logger.warning(
             "xhs content empty url=%s status=%s body_len=%d state=%s",
             _display_url(final_url), status, len(body), bool(state),
@@ -678,7 +727,12 @@ def _fetch_xhs(safe_url, host):
         raise AIError(XHS_ERROR)
 
     links = []
-    link_source = body + ("\n" + transcript["text"] if transcript else "")
+    subtitle_text = ""
+    if transcript:
+        subtitle_text = transcript["text"]
+    if zh_subtitle:
+        subtitle_text = (subtitle_text + "\n\n【中文翻译字幕】\n" + zh_subtitle).strip()
+    link_source = body + ("\n" + subtitle_text if subtitle_text else "")
     for candidate in re.findall(r"https?://[^\s<>\"'）)】]+", link_source):
         candidate = candidate.rstrip(".,;，。；")
         if candidate not in links and "xiaohongshu.com" not in candidate:
@@ -691,14 +745,14 @@ def _fetch_xhs(safe_url, host):
         sections.append(f"作者：{author}")
     if body:
         sections.append("正文：\n" + body)
-    if transcript:
-        sections.append("字幕 / 转写文本：\n" + transcript["text"])
+    if subtitle_text:
+        sections.append("字幕 / 转写文本：\n" + subtitle_text)
     if links:
         sections.append("原文链接：\n" + "\n".join(links[:3]))
     text = "\n".join(sections)[:MAX_URL_CHARS]
     logger.info(
-        "xhs fetch ok host=%s source=%s transcript=%s title=%s author=%s body_len=%d final=%s",
-        host, source, bool(transcript), title[:30], author[:20], len(body), _display_url(final_url),
+        "xhs fetch ok host=%s source=%s transcript=%s zh_subtitle=%s title=%s author=%s body_len=%d final=%s",
+        host, source, bool(transcript), bool(zh_subtitle), title[:30], author[:20], len(body), _display_url(final_url),
     )
     return title or "小红书笔记", text
 

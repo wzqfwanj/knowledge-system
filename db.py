@@ -580,7 +580,7 @@ def store_knowledge(conn, info, attachments=None, links=None, force_level=""):
     }
 
 
-def knowledge_text(conn, limit=6000):
+def knowledge_text(conn, limit=9000):
     """给文本问答用的知识库概览：领域/等级/标题/摘要 + 术语 + 字幕摘录。"""
     root = get_root(conn)
     if root is None:
@@ -597,7 +597,7 @@ def knowledge_text(conn, limit=6000):
             if terms:
                 line += f"｜术语：{terms}"
             if transcript:
-                excerpt = " ".join(str(transcript).split())[:1200]
+                excerpt = " ".join(str(transcript).split())[:3000]
                 line += f"\n    字幕/转写摘录：{excerpt}"
             lines.append(line)
             if len("\n".join(lines)) > limit:
