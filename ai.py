@@ -42,7 +42,8 @@ TRANSCRIPT_URL = os.environ.get("KNOWLEDGE_TRANSCRIPT_URL", "").strip()
 TRANSCRIPT_LANG = os.environ.get("KNOWLEDGE_TRANSCRIPT_LANG", "zh").strip()
 TRANSCRIPT_TIMEOUT = int(os.environ.get("KNOWLEDGE_TRANSCRIPT_TIMEOUT", "60"))
 MAX_VIDEO_CHARS = int(os.environ.get("KNOWLEDGE_VIDEO_CHARS", "10000"))
-VIDEO_HOSTS = ("youtube.com", "youtu.be", "bilibili.com", "b23.tv")
+BILI_SHORT_HOSTS = ("b23.tv", "bili2233.cn", "bili22.cn")
+VIDEO_HOSTS = ("youtube.com", "youtu.be", "bilibili.com") + BILI_SHORT_HOSTS
 
 # 知识等级词：用户有时会把「链接+级别」连写（如 .../ai-inference/顶级），必须识别为等级参数
 LEVEL_WORDS = ("初级", "中级", "高级", "顶级")
@@ -688,7 +689,7 @@ def _fetch_xhs(safe_url, host):
 
 # ---------- B 站（bilibili）专项 ----------
 
-BILIBILI_HOSTS = ("bilibili.com", "b23.tv")
+BILIBILI_HOSTS = ("bilibili.com",) + BILI_SHORT_HOSTS
 BV_PATTERN = re.compile(r"(?:/video/|/)(BV[0-9A-Za-z]{10})")
 BILI_HEADERS = {
     "User-Agent": BROWSER_UA,
@@ -705,6 +706,11 @@ def _is_bilibili(host):
     return any(host == item or host.endswith("." + item) for item in BILIBILI_HOSTS)
 
 
+def _is_bili_short_host(host):
+    host = (host or "").lower()
+    return any(host == item or host.endswith("." + item) for item in BILI_SHORT_HOSTS)
+
+
 def _bili_bvid(url):
     """从 /video/BVxxxx 或 b23.tv/BVxxxx 里取 BV 号。"""
     path = urllib.parse.urlparse(url or "").path or ""
@@ -712,10 +718,11 @@ def _bili_bvid(url):
     return match.group(1) if match else ""
 
 
-def _bili_cookie():
+def _bili_cookie(force_refresh=False):
     """B 站接口风控需要 buvid cookie；从官方 finger/spi 接口拿，缓存 6 小时。"""
     now = time.time()
-    if _bili_cookie_cache["cookie"] and now - _bili_cookie_cache["at"] < 6 * 3600:
+    if (not force_refresh and _bili_cookie_cache["cookie"]
+            and now - _bili_cookie_cache["at"] < 6 * 3600):
         return _bili_cookie_cache["cookie"]
     try:
         request = urllib.request.Request(
@@ -734,20 +741,55 @@ def _bili_cookie():
     return ""
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """不跟随 3xx：短链解析只看 Location，避免进入视频页触发 412。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _bili_resolve_url(url):
+    """B 站短链（b23.tv / bili2233.cn 等）：取 302 Location 里的 BV 号，返回规范视频 URL。
+
+    短链域名的 302 本身是正常的；但直接跟随进入 bilibili.com 视频页会被风控 412，
+    所以这里用不跟随跳转的 opener，只读 Location（必要时跟短链跳转，最多 4 跳）。
+    """
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    current = url
+    for _ in range(4):
+        request = urllib.request.Request(current, headers=BILI_HEADERS)
+        location = ""
+        try:
+            with opener.open(request, timeout=15) as response:
+                location = response.geturl() or ""
+        except urllib.error.HTTPError as error:
+            if error.code in (301, 302, 303, 307, 308):
+                location = error.headers.get("Location", "") if error.headers else ""
+            elif error.code in (401, 403, 412):
+                logger.warning("bili shortlink blocked url=%s http=%s", _display_url(current), error.code)
+                raise AIError(
+                    f"B 站短链解析被风控（HTTP {error.code}），请发完整视频链接（含 BV 号）或稍后再试。"
+                ) from error
+            else:
+                logger.warning("bili shortlink failed url=%s http=%s", _display_url(current), error.code)
+                raise AIError("B 站短链打不开，请检查链接或稍后再试。") from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise AIError("B 站短链打不开，请检查链接或稍后再试。") from error
+        final = urllib.parse.urljoin(current, location) if location else ""
+        bvid = _bili_bvid(final)
+        if bvid:
+            return "https://www.bilibili.com/video/" + bvid
+        next_host = (urllib.parse.urlparse(final).hostname or "").lower()
+        if final and _is_bili_short_host(next_host):
+            current = final
+            continue
+        break
+    raise AIError("B 站短链已失效或没有跳到视频，请发完整视频链接（含 BV 号），或把视频截图拖进来。")
+
+
 def _bili_resolve_short(url):
-    """b23.tv 的非 BV 短链：跟随 302 拿最终地址里的 BV 号。"""
-    request = urllib.request.Request(url, headers=BILI_HEADERS)
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            final = response.geturl() or ""
-    except urllib.error.HTTPError as error:
-        final = getattr(error, "url", "") or ""
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise AIError("B 站短链打不开，请检查链接或稍后再试。") from error
-    bvid = _bili_bvid(final)
-    if not bvid:
-        raise AIError("B 站短链已失效或没有跳到视频，请发完整视频链接（含 BV 号），或把视频截图拖进来。")
-    return bvid
+    """兼容旧调用：返回短链最终地址里的 BV 号。"""
+    return _bili_bvid(_bili_resolve_url(url))
 
 
 def _bili_duration(seconds):
@@ -773,31 +815,50 @@ def _bilibili_meta(url):
     """B 站视频：走官方公开接口拿标题/简介/UP 主/数据；字幕拿不到就降级。"""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     bvid = _bili_bvid(url)
-    if not bvid and host.endswith("b23.tv"):
+    if not bvid and _is_bili_short_host(host):
         bvid = _bili_resolve_short(url)
     if not bvid:
         raise AIError("这条 B 站链接里没有识别出 BV 号，检查一下链接或直接发视频页截图。")
 
-    cookie = _bili_cookie()
-    headers = dict(BILI_HEADERS)
-    if cookie:
-        headers["Cookie"] = cookie
     api = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid
-    try:
-        with urllib.request.urlopen(urllib.request.Request(api, headers=headers), timeout=20) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        logger.warning("bili view failed bvid=%s http=%s", bvid, error.code)
-        if error.code == 412:
-            raise AIError("B 站拒绝了抓取（HTTP 412 风控），稍后再试，或把视频截图拖进来。") from error
-        if error.code in (401, 403):
-            raise AIError("B 站需要登录 / 没有权限读取这个视频，建议改发视频截图。") from error
-        if error.code == 404:
-            raise AIError("B 站视频不存在或已删除。") from error
-        raise AIError(f"B 站接口请求失败（HTTP {error.code}），稍后再试。") from error
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
-        logger.warning("bili view failed bvid=%s err=%s", bvid, type(error).__name__)
-        raise AIError("连接 B 站失败，请检查网络或稍后再试。") from error
+    payload = None
+    for attempt in (0, 1):
+        cookie = _bili_cookie(force_refresh=(attempt == 1))
+        headers = dict(BILI_HEADERS)
+        if cookie:
+            headers["Cookie"] = cookie
+        try:
+            with urllib.request.urlopen(urllib.request.Request(api, headers=headers), timeout=20) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if payload.get("code") == -412 and attempt == 0:
+                # 风控：清掉缓存 buvid，换新 cookie 重试一次
+                logger.warning("bili view blocked(412) bvid=%s retry=1", bvid)
+                _bili_cookie_cache["cookie"] = ""
+                _bili_cookie_cache["at"] = 0.0
+                payload = None
+                continue
+            break
+        except urllib.error.HTTPError as error:
+            logger.warning("bili view failed bvid=%s http=%s attempt=%s", bvid, error.code, attempt + 1)
+            if error.code == 412 and attempt == 0:
+                _bili_cookie_cache["cookie"] = ""
+                _bili_cookie_cache["at"] = 0.0
+                payload = None
+                continue
+            if error.code == 412:
+                raise AIError(
+                    "B 站接口风控（HTTP 412），刷新 buvid 重试后仍被拒绝。请稍后再试，或把视频截图拖进来。"
+                ) from error
+            if error.code in (401, 403):
+                raise AIError("B 站需要登录 / 没有权限读取这个视频，建议改发视频截图。") from error
+            if error.code == 404:
+                raise AIError("B 站视频不存在或已删除。") from error
+            raise AIError(f"B 站接口请求失败（HTTP {error.code}），稍后再试。") from error
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+            logger.warning("bili view failed bvid=%s err=%s", bvid, type(error).__name__)
+            raise AIError("连接 B 站失败，请检查网络或稍后再试。") from error
+    if payload is None:
+        raise AIError("B 站接口请求失败，稍后再试或发视频截图。")
 
     code = payload.get("code")
     if code == -404:
@@ -807,7 +868,7 @@ def _bilibili_meta(url):
     if code == -101:
         raise AIError("B 站需要登录才能读取这个视频信息，建议改发视频截图。")
     if code == -412:
-        raise AIError("B 站拒绝了抓取（风控），稍后再试，或把视频截图拖进来。")
+        raise AIError("B 站接口风控（code=-412），刷新 buvid 重试后仍被拒绝。请稍后再试，或把视频截图拖进来。")
     if code != 0:
         logger.warning("bili view code bvid=%s code=%s", bvid, code)
         raise AIError(f"B 站接口返回错误（code={code}），稍后再试或发视频截图。")
@@ -972,19 +1033,29 @@ def _fetch_video_text(safe_url, host):
 
     返回 (title, text)；取不到字幕且无元数据时返回 None，交给后面的静态抓取（标题/简介）兜底。
     """
-    transcript, transcript_elapsed = _fetch_transcript(safe_url, host)
     meta_title, meta_text = "", ""
+    meta_error = None
+    skip_transcript = False
     if _is_bilibili(host):
         try:
             meta_title, meta_text = _bilibili_meta(safe_url)
-        except AIError:
-            if not transcript:
-                raise
-            logger.warning("video meta failed host=%s (transcript ok, ignored)", host)
+        except AIError as error:
+            meta_error = error
+            logger.warning("video meta failed host=%s err=%s", host, str(error)[:120])
         except Exception as error:  # noqa: BLE001
-            if not transcript:
-                raise AIError(VIDEO_ERROR) from error
+            meta_error = AIError(VIDEO_ERROR)
             logger.warning("video meta failed host=%s err=%s", host, type(error).__name__)
+        # 超长视频（≥2 小时）的语音转写大概率 Request Entity Too Large：直接降级元数据，省去等待
+        match = re.search(r"时长：(\d+)小时", meta_text or "")
+        if match and int(match.group(1)) >= 2:
+            skip_transcript = True
+            logger.info(
+                "video transcript host=%s skipped=long_video duration_hours=%s", host, match.group(1)
+            )
+
+    transcript, transcript_elapsed = None, 0.0
+    if not skip_transcript:
+        transcript, transcript_elapsed = _fetch_transcript(safe_url, host)
 
     if transcript:
         title = transcript["title"] or meta_title or "视频"
@@ -1005,6 +1076,8 @@ def _fetch_video_text(safe_url, host):
             host, transcript_elapsed, len(meta_text),
         )
         return meta_title or "视频", meta_text[:MAX_URL_CHARS]
+    if meta_error is not None:
+        raise meta_error
     return None
 
 
@@ -1105,6 +1178,18 @@ def fetch_url_text(url):
 
     # 视频链接：优先字幕接口；B 站取不到字幕时降级元数据，其它站点继续走静态抓取（标题/简介）
     if _is_video_host(host):
+        # B 站短链（b23.tv / bili2233.cn 等）先解析到 bilibili.com/video/BV…，再走视频路径，
+        # 避免直接抓短链/视频页触发 412
+        if _is_bili_short_host(host):
+            bvid = _bili_bvid(safe_url)
+            canonical = (
+                "https://www.bilibili.com/video/" + bvid
+                if bvid
+                else _bili_resolve_url(safe_url)
+            )
+            logger.info("bili shortlink host=%s resolved=%s", host, _display_url(canonical))
+            safe_url = canonical
+            host = "www.bilibili.com"
         video = _fetch_video_text(safe_url, host)
         if video is not None:
             return video
