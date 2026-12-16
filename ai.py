@@ -30,6 +30,12 @@ MAX_DOC_CHARS = 12000
 MAX_URL_CHARS = 6000
 MAX_URLS = 2
 
+# 视频字幕接口（wkeeli-tools get_transcript）：GET ?url=<视频链接> → {"title","text"}
+TRANSCRIPT_URL = os.environ.get("KNOWLEDGE_TRANSCRIPT_URL", "https://wkeeli.cn/yt/api/transcript")
+TRANSCRIPT_TIMEOUT = int(os.environ.get("KNOWLEDGE_TRANSCRIPT_TIMEOUT", "60"))
+MAX_VIDEO_CHARS = int(os.environ.get("KNOWLEDGE_VIDEO_CHARS", "10000"))
+VIDEO_HOSTS = ("youtube.com", "youtu.be", "bilibili.com", "b23.tv")
+
 # 知识等级词：用户有时会把「链接+级别」连写（如 .../ai-inference/顶级），必须识别为等级参数
 LEVEL_WORDS = ("初级", "中级", "高级", "顶级")
 # URL 末尾常见的标点（提取时去掉，避免把标点编进地址）
@@ -752,6 +758,96 @@ def _bilibili_meta(url):
     return title, "\n".join(lines)
 
 
+# ---------- 视频链接：字幕接口（wkeeli-tools /yt/api/transcript） ----------
+
+VIDEO_ERROR = "这个视频暂时取不到字幕，可以先发视频的截图或简介给我，或稍后再试。"
+
+
+def _is_video_host(host):
+    host = (host or "").lower()
+    return any(host == item or host.endswith("." + item) for item in VIDEO_HOSTS)
+
+
+def _fetch_transcript(url, host):
+    """调用平台字幕接口；返回 ({"title","text","elapsed"} 或 None, elapsed)。失败不抛异常。"""
+    started = time.time()
+    query = urllib.parse.urlencode({"url": url})
+    endpoint = TRANSCRIPT_URL + ("&" if "?" in TRANSCRIPT_URL else "?") + query
+    request = urllib.request.Request(
+        endpoint,
+        headers={"Accept": "application/json", "User-Agent": BROWSER_UA},
+    )
+    reason = ""
+    title, text = "", ""
+    try:
+        with urllib.request.urlopen(request, timeout=TRANSCRIPT_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        title = " ".join(str(payload.get("title") or "").split())[:120]
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            reason = "empty_text"
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            body = error.read().decode("utf-8", errors="ignore")
+            parsed = json.loads(body or "{}")
+            detail = str(parsed.get("detail") or parsed.get("error") or body)[:160]
+        except Exception:  # noqa: BLE001
+            detail = ""
+        reason = f"http={error.code} {detail}".strip()
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as error:
+        reason = f"{type(error).__name__}: {str(error)[:100]}"
+    elapsed = time.time() - started
+    if text:
+        logger.info("transcript host=%s used=True elapsed=%.1fs chars=%d", host, elapsed, len(text))
+        return {"title": title, "text": text, "elapsed": elapsed}, elapsed
+    logger.warning(
+        "transcript host=%s used=False elapsed=%.1fs reason=%s", host, elapsed, reason or "unknown"
+    )
+    return None, elapsed
+
+
+def _fetch_video_text(safe_url, host):
+    """视频整理取文案：字幕优先；B 站再叠加元数据（字幕优先、元数据补充）。
+
+    返回 (title, text)；取不到字幕且无元数据时返回 None，交给后面的静态抓取（标题/简介）兜底。
+    """
+    transcript, transcript_elapsed = _fetch_transcript(safe_url, host)
+    meta_title, meta_text = "", ""
+    if _is_bilibili(host):
+        try:
+            meta_title, meta_text = _bilibili_meta(safe_url)
+        except AIError:
+            if not transcript:
+                raise
+            logger.warning("video meta failed host=%s (transcript ok, ignored)", host)
+        except Exception as error:  # noqa: BLE001
+            if not transcript:
+                raise AIError(VIDEO_ERROR) from error
+            logger.warning("video meta failed host=%s err=%s", host, type(error).__name__)
+
+    if transcript:
+        title = transcript["title"] or meta_title or "视频"
+        sections = [f"视频标题：{title}"]
+        if meta_text:
+            sections.append("视频元数据（补充）：\n" + meta_text)
+        sections.append("字幕 / 转写文本：\n" + transcript["text"])
+        text = "\n\n".join(sections)[:MAX_VIDEO_CHARS]
+        logger.info(
+            "video transcript host=%s used=True elapsed=%.1fs transcript_chars=%d meta_chars=%d final_chars=%d",
+            host, transcript_elapsed, len(transcript["text"]), len(meta_text), len(text),
+        )
+        return title, text
+
+    if meta_text:
+        logger.info(
+            "video transcript host=%s used=False elapsed=%.1fs fallback=bilibili_meta meta_chars=%d",
+            host, transcript_elapsed, len(meta_text),
+        )
+        return meta_title or "视频", meta_text[:MAX_URL_CHARS]
+    return None
+
+
 # ---------- /pw/ 无头浏览器渲染兜底 ----------
 
 
@@ -834,15 +930,25 @@ def fetch_url_text(url):
     host = (urllib.parse.urlparse(raw_url).hostname or "").lower()
     site = _site_hint(host)
     safe_url = urllib.parse.quote(raw_url, safe=":/?&=%#[]@!$'()*+,;")
-    _check_url(safe_url)
+    if _is_video_host(host):
+        # 视频站真正的文案来自平台字幕接口（在另一台机器上抓取）；本机 DNS 可能把 youtube 解析成
+        # 非公网地址（如 2001::1）导致误拒，这里只校验 URL 格式 + 白名单域名，不做 DNS 公网解析校验。
+        parts = urllib.parse.urlsplit(safe_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or _is_ip_literal(parts.hostname):
+            raise AIError("链接格式不对（只支持公网 http/https 地址），检查一下再发。")
+    else:
+        _check_url(safe_url)
 
     # 小红书：移动端 UA + SSR HTML 专路径（桌面 UA 会 302 到 /login；/pw 受风控只给标题）
     if _is_xhs(host):
         return _fetch_xhs(safe_url, host)
 
-    # B 站走官方公开接口（网页本身 412 反爬，接口带 buvid cookie 可读）
-    if _is_bilibili(host):
-        return _bilibili_meta(safe_url)
+    # 视频链接：优先字幕接口；B 站取不到字幕时降级元数据，其它站点继续走静态抓取（标题/简介）
+    if _is_video_host(host):
+        video = _fetch_video_text(safe_url, host)
+        if video is not None:
+            return video
+        logger.info("video transcript host=%s used=False fallback=static", host)
 
     parts = urllib.parse.urlsplit(safe_url)
     headers = dict(BROWSER_HEADERS)
@@ -866,6 +972,8 @@ def fetch_url_text(url):
         request_url = getattr(error, "url", "") or safe_url
         display = _display_url(request_url)
         logger.warning("url fetch failed url=%s http=%s", display, error.code)
+        if _is_video_host(host):
+            raise AIError(VIDEO_ERROR) from error
         hint = f"（{site}的页面需要登录）" if site else ""
         if error.code == 412:
             raise AIError(
@@ -887,6 +995,8 @@ def fetch_url_text(url):
         logger.warning(
             "url fetch failed url=%s err=%s: %s", display, type(error).__name__, str(error)[:120]
         )
+        if _is_video_host(host):
+            raise AIError(VIDEO_ERROR) from error
         raise AIError(f"链接抓取失败：{display}。请检查链接或稍后再试。") from error
 
     try:
@@ -907,14 +1017,24 @@ def fetch_url_text(url):
                 break
     except Exception as error:  # noqa: BLE001
         logger.warning("url parse failed host=%s err=%s", host, type(error).__name__)
+        if _is_video_host(host):
+            raise AIError(VIDEO_ERROR) from error
         raise AIError("链接抓取失败，请检查链接或稍后再试。") from error
+
+    # 视频无字幕时的静态兜底：优先拿 og:title / og:description（标题简介）
+    if _is_video_host(host) and len(text) < 200:
+        meta_title = _meta_content(page, ("og:title", "twitter:title"))
+        meta_desc = _meta_content(page, ("og:description", "description"))
+        if meta_title or meta_desc:
+            title = meta_title or title
+            text = "\n".join(part for part in (meta_title, meta_desc) if part)
 
     text = text[:MAX_URL_CHARS]
     static_len = len(text)
 
     # 静态抓取拿到的文本太短 / 像空壳（SPA）时，用 /pw/ 无头浏览器渲染兜底；
     # 渲染失败只记日志，保留静态结果，不把整个抓取搞挂。
-    if PW_RENDER and (static_len < PW_STATIC_MIN or _looks_dead(title, text)):
+    if PW_RENDER and (static_len < PW_STATIC_MIN or _looks_dead(title, text)) and not _is_video_host(host):
         if site in STRICT_SITES:
             logger.info("url render host=%s skipped=strict_site site=%s", host, site)
         else:
@@ -954,6 +1074,11 @@ def fetch_url_text(url):
                     "url render host=%s used=False elapsed=%.1fs static_len=%d render_len=%d reason=%s",
                     host, elapsed, static_len, len(render_text), render_reason or "unknown",
                 )
+
+    if _is_video_host(host) and (len(text) < 60 or _looks_dead(title, text)):
+        display = _display_url(final_url)
+        logger.warning("video content too short url=%s http=%s len=%d", display, status, len(text))
+        raise AIError(VIDEO_ERROR)
 
     if site and (len(text) < 800 or _looks_dead(title, text)):
         display = _display_url(final_url)
