@@ -362,6 +362,104 @@ def store_reply(results, links_meta):
     return jsonify({"reply": reply, "changes": changes})
 
 
+# ---------- 同视频去重（B 站同 BV / YouTube 同视频） ----------
+
+
+def _build_merged_links(node, identities, links_meta, title):
+    """合并后的链接：同视频旧链接规范成 canonical，保留其它链接，再补短链与规范链接。"""
+    canonical = ""
+    if identities:
+        kind, video_id = identities[0]
+        if kind == "bilibili":
+            canonical = "https://www.bilibili.com/video/" + video_id
+        else:
+            canonical = "https://www.youtube.com/watch?v=" + video_id
+    result = []
+    seen = set()
+    for link in node.get("links") or []:
+        url = str((link or {}).get("url") or "").strip()
+        if not url:
+            continue
+        identity = ai.video_identity(url)
+        if identity in identities:
+            clean = ai.canonical_video_url(url) or canonical
+            if clean and clean not in seen:
+                result.append({"url": clean, "title": (link or {}).get("title") or title})
+                seen.add(clean)
+        elif url not in seen:
+            result.append({"url": url, "title": (link or {}).get("title") or ""})
+            seen.add(url)
+    for link in links_meta or []:
+        url = str((link or {}).get("url") or "").strip()
+        if url and url not in seen:
+            result.append({"url": url, "title": (link or {}).get("title") or title})
+            seen.add(url)
+    if canonical and canonical not in seen:
+        result.append({"url": canonical, "title": title})
+    return result
+
+
+def _prepare_video_merge(conn, items, links_meta, urls):
+    """整理出 1 条且链接是视频时：同 BV / 同视频已有节点 → 改写成合并目标（不改 title/domain/层级）。"""
+    if len(items) != 1 or not urls:
+        return items, None
+    identities = []
+    for url in urls:
+        identity = ai.video_identity(url)
+        if identity and identity not in identities:
+            identities.append(identity)
+    if not identities:
+        return items, None
+    root = db.get_root(conn)
+    root_id = root["id"] if root else -1
+    rows = conn.execute(
+        "SELECT * FROM nodes WHERE deleted_at = '' AND links != '[]' ORDER BY id"
+    ).fetchall()
+    target = None
+    for row in rows:
+        node = db.row_to_node(row)
+        if not node["parent_id"] or node["parent_id"] == root_id:
+            continue
+        if db.children(conn, node["id"]):
+            continue
+        for link in node["links"]:
+            identity = ai.video_identity((link or {}).get("url") or "")
+            if identity in identities:
+                target = node
+                break
+        if target:
+            break
+    if target is None:
+        return items, None
+    parent = db.get_node(conn, target["parent_id"])
+    domain = parent["name"] if parent else "其他"
+    item = dict(items[0])
+    item["title"] = target["name"]
+    item["category"] = domain
+    item["domain"] = domain
+    merged_links = _build_merged_links(target, identities, links_meta, target["name"])
+    logger.info(
+        "video dedupe hit node=%s identities=%s title=%s", target["id"], identities, target["name"]
+    )
+    return [item], {"node_id": target["id"], "links": merged_links}
+
+
+def _store_with_video_dedupe(conn, items, attachments, links_meta, urls, level):
+    """同视频去重后入库（新建或合并更新），并写回整理后的链接。"""
+    items, merge_info = _prepare_video_merge(conn, items, links_meta, urls)
+    results = [
+        db.store_knowledge(conn, item, attachments, links=links_meta, force_level=level)
+        for item in items
+    ]
+    if merge_info:
+        db.update_node(
+            conn,
+            merge_info["node_id"],
+            links=json.dumps(merge_info["links"], ensure_ascii=False),
+        )
+    return results
+
+
 def pending_organize_dialog(session_id, message):
     """整理完成但用户还没指定等级时：等用户选等级再入库；支持取消。"""
     with open_db() as conn:
@@ -387,16 +485,16 @@ def pending_organize_dialog(session_id, message):
     items = payload.get("items") or []
     attachments = payload.get("attachments") or []
     links_meta = payload.get("links") or []
+    urls = payload.get("urls") or []
     if not items:
         with open_db() as conn:
             db.clear_pending_organize(conn, session_id)
         return jsonify({"reply": "暂存内容丢了，请重新发一次要整理的内容。", "changes": []})
     try:
         with open_db() as conn:
-            results = [
-                db.store_knowledge(conn, item, attachments, links=links_meta, force_level=level)
-                for item in items
-            ]
+            results = _store_with_video_dedupe(
+                conn, items, attachments, links_meta, urls, level
+            )
             db.clear_pending_organize(conn, session_id)
     except Exception:
         logger.exception("pending store crashed")
@@ -475,7 +573,12 @@ def organize_mode(message, uploads):
             db.save_pending_organize(
                 conn,
                 session_id,
-                {"items": items, "attachments": attachments, "links": links_meta},
+                {
+                    "items": items,
+                    "attachments": attachments,
+                    "links": links_meta,
+                    "urls": urls[: ai.MAX_URLS],
+                },
             )
         preview = "、".join(f"「{item['domain']}」→「{item['title']}」" for item in items[:3])
         return jsonify(
@@ -487,12 +590,14 @@ def organize_mode(message, uploads):
 
     try:
         with open_db() as conn:
-            results = [
-                db.store_knowledge(
-                    conn, item, attachments, links=links_meta, force_level=requested_level
-                )
-                for item in items
-            ]
+            results = _store_with_video_dedupe(
+                conn,
+                items,
+                attachments,
+                links_meta,
+                urls[: ai.MAX_URLS],
+                requested_level,
+            )
     except Exception:
         logger.exception("store crashed")
         return fail("入库时出错了，请稍后重试。", 500)

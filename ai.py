@@ -699,6 +699,7 @@ BILI_HEADERS = {
     "Origin": "https://www.bilibili.com",
 }
 _bili_cookie_cache = {"cookie": "", "at": 0.0}
+_bili_short_cache = {}
 
 
 def _is_bilibili(host):
@@ -756,6 +757,9 @@ def _bili_resolve_url(url):
     """
     opener = urllib.request.build_opener(_NoRedirectHandler)
     current = url
+    cached = _bili_short_cache.get(url)
+    if cached and time.time() - cached[1] < 1800:
+        return cached[0]
     for _ in range(4):
         request = urllib.request.Request(current, headers=BILI_HEADERS)
         location = ""
@@ -778,7 +782,9 @@ def _bili_resolve_url(url):
         final = urllib.parse.urljoin(current, location) if location else ""
         bvid = _bili_bvid(final)
         if bvid:
-            return "https://www.bilibili.com/video/" + bvid
+            canonical = "https://www.bilibili.com/video/" + bvid
+            _bili_short_cache[url] = (canonical, time.time())
+            return canonical
         next_host = (urllib.parse.urlparse(final).hostname or "").lower()
         if final and _is_bili_short_host(next_host):
             current = final
@@ -1079,6 +1085,44 @@ def _fetch_video_text(safe_url, host):
     if meta_error is not None:
         raise meta_error
     return None
+
+
+def video_identity(url):
+    """视频唯一标识：B 站 ("bilibili", "BV…") / YouTube ("youtube", video_id)；非视频返回 None。
+
+    用于同 BV / 同视频去重（短链会先解析出 BV；解析失败返回 None，不影响正常整理）。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    host = (urllib.parse.urlparse(raw).hostname or "").lower()
+    if _is_bilibili(host):
+        bvid = _bili_bvid(raw)
+        if not bvid and _is_bili_short_host(host):
+            try:
+                bvid = _bili_bvid(_bili_resolve_url(raw))
+            except AIError:
+                bvid = ""
+        return ("bilibili", bvid) if bvid else None
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        video_id = (urllib.parse.urlparse(raw).path or "").strip("/").split("/")[0]
+        return ("youtube", video_id) if video_id else None
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+        video_id = (query.get("v") or [""])[0]
+        return ("youtube", video_id) if video_id else None
+    return None
+
+
+def canonical_video_url(url):
+    """把视频链接（含短链/带追踪参数的链接）规范成唯一地址；非视频返回空串。"""
+    identity = video_identity(url)
+    if not identity:
+        return ""
+    kind, video_id = identity
+    if kind == "bilibili":
+        return "https://www.bilibili.com/video/" + video_id
+    return "https://www.youtube.com/watch?v=" + video_id
 
 
 # ---------- /pw/ 无头浏览器渲染兜底 ----------
